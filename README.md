@@ -1,1 +1,43 @@
 # Trading-bot
+
+A Binance USDⓈ-M futures bot that trades bounces inside the Bollinger Bands.
+It is a rebuild of the 2022-23 bot (kept for reference in `legacy/`). By default it runs on
+**Binance Demo Trading** with play money.
+
+## Strategy
+
+The bands are 20 periods at 2 standard deviations on 30m closes. The bot checks them on every closed 1m candle.
+`gap` is a quarter of the band width.
+
+- **Long:** price enters the bottom quarter of the band, the bot follows it down, and buys when it bounces up by one `gap`.
+  It exits after price reaches the top quarter and then pulls back by 1.25 `gap`. Stop loss is 2 `gap`.
+- **Short:** the mirror image. The exit uses tighter steps of an eighth of the band.
+- Only one side is active at a time. Orders are market orders, and closing orders are `reduceOnly`.
+
+The exact rules are in `bot/strategy.py`.
+
+## Setup
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env      # then put your DEMO API key and secret in .env
+```
+
+To get demo keys, log in at https://demo.binance.com, open the futures page, then go to API Management and choose Create API.
+Never commit keys. `.env` is git-ignored.
+
+## Run
+
+```bash
+python -m bot.run --check   # checks keys, prints balance and bands, places no orders
+python -m bot.run           # trades on demo (BINANCE_LIVE=false)
+python -m bot.backtest --days 30 --trades-csv trades.csv
+python -m pytest -q
+```
+
+On startup the bot stops if a position is already open on the symbol. It also stops if Binance's position
+ever differs from what the bot expects. Logs go to `bot.log`.
+
+To trade with real money, set `BINANCE_LIVE=true` and use a live key. Give that key Futures permission only,
+with withdrawals off and IP-restricted to the server.

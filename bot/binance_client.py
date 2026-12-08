@@ -1,0 +1,92 @@
+"""Minimal Binance USDⓈ-M futures REST client (signed with HMAC-SHA256).
+
+Only the calls the bot needs. Works against live or demo depending on base_url.
+"""
+
+import hashlib
+import hmac
+import logging
+import time
+from urllib.parse import urlencode
+
+import requests
+
+log = logging.getLogger(__name__)
+
+
+class BinanceError(Exception):
+    pass
+
+
+class FuturesClient:
+    def __init__(self, base_url: str, api_key: str = "", api_secret: str = ""):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.api_secret = api_secret.encode()
+        self.session = requests.Session()
+        if api_key:
+            self.session.headers["X-MBX-APIKEY"] = api_key
+        self.time_offset_ms = 0
+
+    # ---------- plumbing ----------
+    def _request(self, method: str, path: str, params=None, signed=False):
+        params = dict(params or {})
+        if signed:
+            params["timestamp"] = int(time.time() * 1000) + self.time_offset_ms
+            params["recvWindow"] = 5000
+            query = urlencode(params)
+            sig = hmac.new(self.api_secret, query.encode(), hashlib.sha256).hexdigest()
+            query += f"&signature={sig}"
+        else:
+            query = urlencode(params)
+        url = f"{self.base_url}{path}"
+        if query:
+            url += f"?{query}"
+        resp = self.session.request(method, url, timeout=10)
+        try:
+            data = resp.json()
+        except ValueError:
+            data = resp.text
+        if resp.status_code >= 400:
+            raise BinanceError(f"{method} {path} -> {resp.status_code}: {data}")
+        return data
+
+    def sync_time(self) -> None:
+        server = self._request("GET", "/fapi/v1/time")["serverTime"]
+        self.time_offset_ms = server - int(time.time() * 1000)
+        log.info("Clock offset vs Binance: %d ms", self.time_offset_ms)
+
+    # ---------- market data (public) ----------
+    def klines(self, symbol: str, interval: str, limit: int = 500,
+               start_ms: int | None = None, end_ms: int | None = None) -> list:
+        params = {"symbol": symbol, "interval": interval, "limit": limit}
+        if start_ms is not None:
+            params["startTime"] = start_ms
+        if end_ms is not None:
+            params["endTime"] = end_ms
+        return self._request("GET", "/fapi/v1/klines", params)
+
+    def closes(self, symbol: str, interval: str, limit: int) -> list[float]:
+        return [float(k[4]) for k in self.klines(symbol, interval, limit)]
+
+    # ---------- account (signed) ----------
+    def balance(self) -> list:
+        return self._request("GET", "/fapi/v2/balance", signed=True)
+
+    def set_leverage(self, symbol: str, leverage: int):
+        return self._request("POST", "/fapi/v1/leverage",
+                             {"symbol": symbol, "leverage": leverage}, signed=True)
+
+    def position_amount(self, symbol: str) -> float:
+        """Signed position size: >0 long, <0 short, 0 flat (one-way mode)."""
+        rows = self._request("GET", "/fapi/v2/positionRisk",
+                             {"symbol": symbol}, signed=True)
+        return sum(float(r["positionAmt"]) for r in rows)
+
+    def market_order(self, symbol: str, side: str, quantity: float,
+                     reduce_only: bool = False):
+        params = {"symbol": symbol, "side": side, "type": "MARKET",
+                  "quantity": f"{quantity:g}"}
+        if reduce_only:
+            params["reduceOnly"] = "true"
+        return self._request("POST", "/fapi/v1/order", params, signed=True)
