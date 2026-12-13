@@ -34,6 +34,11 @@ Two deliberate differences from the original, both bug fixes:
 1. A stop-loss also resets the trailing levels (the old code left them set).
 2. The old code re-checked the rules on every websocket tick with a price that
    only changed once a minute; here `step` is called once per closed 1m candle.
+
+Optional confirmation (see filters.py): `step` takes `allow_long` and
+`allow_short`. If a bounce would open a trade on a side that is not allowed,
+the trade is skipped and that side is disarmed, so the cycle starts over.
+Both default to True, which is the original behaviour.
 """
 
 from dataclasses import dataclass, field
@@ -57,6 +62,8 @@ class BandBounceStrategy:
     sell_price: float = 0.0  # short reference price
     pre_level: int = -1
     cur_level: int = 0
+    skipped_long: int = 0    # bounces rejected by the entry filter
+    skipped_short: int = 0
     log: list = field(default_factory=list)
 
     @property
@@ -71,8 +78,10 @@ class BandBounceStrategy:
         self.pre_level = -1
         self.cur_level = 0
 
-    def step(self, cp: float, ub: float, lb: float) -> list[Order]:
-        """Feed one price. Returns the orders to send, in order."""
+    def step(self, cp: float, ub: float, lb: float,
+             allow_long: bool = True, allow_short: bool = True) -> list[Order]:
+        """Feed one price. Returns the orders to send, in order.
+        allow_long / allow_short gate new entries only, never exits."""
         orders: list[Order] = []
         gap = (ub - lb) / 4
         lgap = (ub - lb) / 8
@@ -90,9 +99,13 @@ class BandBounceStrategy:
                 self.cur_level += 1
                 self.buy_price -= gap + lgap
             if cp > self.buy_price + gap and stepped() and self.triggerl == 1:
-                orders.append(Order("BUY", "open_long", False))
+                if allow_long:
+                    orders.append(Order("BUY", "open_long", False))
+                    self.buy = 1
+                else:  # filter said no: drop this setup, free the short side
+                    self.skipped_long += 1
+                    self.sell = 0
                 self.buy_price = cp
-                self.buy = 1
                 self.triggerl = 0
                 self._reset_levels()
 
@@ -128,9 +141,13 @@ class BandBounceStrategy:
                 self.cur_level += 1
                 self.sell_price += gap
             if cp < self.sell_price - gap and stepped() and self.triggers == 1:
-                orders.append(Order("SELL", "open_short", False))
+                if allow_short:
+                    orders.append(Order("SELL", "open_short", False))
+                    self.sell = 1
+                else:
+                    self.skipped_short += 1
+                    self.buy = 0
                 self.sell_price = cp
-                self.sell = 1
                 self.triggers = 0
                 self._reset_levels()
 

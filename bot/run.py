@@ -13,6 +13,7 @@ import websocket
 
 from .binance_client import BinanceError, FuturesClient
 from .config import load_config
+from .filters import ALLOW_ALL, EntryFilter
 from .strategy import BandBounceStrategy, bollinger
 
 log = logging.getLogger("bot")
@@ -21,6 +22,8 @@ log = logging.getLogger("bot")
 # The docs don't say whether demo moved too, so fall back to /ws if /market is silent.
 WS_PATHS = ["/market/ws", "/ws"]
 NO_DATA_TIMEOUT_S = 60
+# Candles fetched for RSI/KDJ so their smoothing has settled (Binance max is 1500).
+FILTER_HISTORY = 300
 
 
 def stream_urls(ws_base: str, stream: str) -> list[str]:
@@ -37,18 +40,34 @@ class Bot:
         self.client = client
         self.strategy = BandBounceStrategy()
 
-    def bands(self, last_price: float | None = None):
-        closes = self.client.closes(self.cfg.symbol, self.cfg.band_interval,
-                                    self.cfg.band_length)
+    def market(self, last_price: float | None = None):
+        """Bands and entry-filter verdict from the band-interval candles.
+        The newest candle is still open; last_price replaces its close."""
+        f = self.cfg.filters
+        limit = max(self.cfg.band_length, FILTER_HISTORY if f.enabled else 0)
+        rows = self.client.candles(self.cfg.symbol, self.cfg.band_interval, limit)
+        h, l, c = rows[-1]
         if last_price is not None:
-            closes[-1] = last_price  # the newest band candle is still open
-        return bollinger(closes, self.cfg.band_k)
+            h, l, c = max(h, last_price), min(l, last_price), last_price
+        closes = [r[2] for r in rows[-self.cfg.band_length:-1]] + [c]
+        lb, mid, ub = bollinger(closes, self.cfg.band_k)
+        verdict = ALLOW_ALL
+        if f.enabled:
+            verdict = EntryFilter.from_history(f, rows[:-1]).check(h, l, c)
+        return lb, mid, ub, verdict
+
+    def bands(self, last_price: float | None = None):
+        return self.market(last_price)[:3]
 
     def on_tick(self, cp: float):
-        lb, mid, ub = self.bands(cp)
-        orders = self.strategy.step(cp, ub, lb)
-        log.info("price=%.6f lower=%.6f mid=%.6f upper=%.6f pos=%s",
-                 cp, lb, mid, ub, self.strategy.position)
+        lb, mid, ub, v = self.market(cp)
+        st = self.strategy
+        skips = st.skipped_long + st.skipped_short
+        orders = st.step(cp, ub, lb, v.allow_long, v.allow_short)
+        if st.skipped_long + st.skipped_short > skips:
+            log.info("Bounce skipped: entry filter did not confirm (%s)", v.text())
+        log.info("price=%.6f lower=%.6f mid=%.6f upper=%.6f pos=%s %s",
+                 cp, lb, mid, ub, self.strategy.position, v.text())
         for order in orders:
             log.info("ORDER %s %s %g (%s)", order.side, self.cfg.symbol,
                      self.cfg.quantity, order.reason)
@@ -129,6 +148,7 @@ def main():
     cfg = load_config()
     log.info("Mode: %s  symbol=%s qty=%g leverage=%dx",
              "LIVE" if cfg.live else "DEMO", cfg.symbol, cfg.quantity, cfg.leverage)
+    log.info("Entry filters: %s", cfg.filters.describe())
     client = FuturesClient(cfg.rest_url, cfg.api_key, cfg.api_secret)
     client.sync_time()
 
@@ -144,9 +164,9 @@ def main():
                  f"{max_lev}x for {cfg.symbol}. Lower it in .env.")
 
     bot = Bot(cfg, client)
-    lb, mid, ub = bot.bands()
-    log.info("Bands on %s: lower=%.6f mid=%.6f upper=%.6f",
-             cfg.band_interval, lb, mid, ub)
+    lb, mid, ub, v = bot.market()
+    log.info("Bands on %s: lower=%.6f mid=%.6f upper=%.6f %s",
+             cfg.band_interval, lb, mid, ub, v.text())
     if args.check:
         log.info("Check finished. Keys work; no orders placed.")
         return

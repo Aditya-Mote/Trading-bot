@@ -8,10 +8,13 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .filters import FilterSettings
+
 LIVE_REST = "https://fapi.binance.com"
 LIVE_WS = "wss://fstream.binance.com"
 DEMO_REST = "https://demo-fapi.binance.com"
 DEMO_WS = "wss://demo-fstream.binance.com"
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 
 
 def _load_dotenv(path: Path) -> None:
@@ -38,6 +41,7 @@ class Config:
     band_length: int
     band_k: float
     tick_interval: str   # candle whose close drives each strategy step
+    filters: FilterSettings = FilterSettings()  # RSI/KDJ entry confirmation
 
     @property
     def rest_url(self) -> str:
@@ -48,8 +52,28 @@ class Config:
         return LIVE_WS if self.live else DEMO_WS
 
 
+def _flag(env, name: str) -> bool:
+    return env.get(name, "false").lower() in ("1", "true", "yes")
+
+
+def load_filters(env=None) -> FilterSettings:
+    if env is None:
+        _load_dotenv(ENV_PATH)
+        env = os.environ
+    return FilterSettings(
+        use_rsi=_flag(env, "RSI_FILTER"),
+        rsi_period=int(env.get("RSI_PERIOD", "14")),
+        rsi_long_max=float(env.get("RSI_LONG_MAX", "45")),
+        rsi_short_min=float(env.get("RSI_SHORT_MIN", "55")),
+        use_kdj=_flag(env, "KDJ_FILTER"),
+        kdj_n=int(env.get("KDJ_N", "9")),
+        kdj_m1=int(env.get("KDJ_M1", "3")),
+        kdj_m2=int(env.get("KDJ_M2", "3")),
+    )
+
+
 def load_config(require_keys: bool = True) -> Config:
-    _load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+    _load_dotenv(ENV_PATH)
     env = os.environ
     api_key = env.get("BINANCE_API_KEY", "")
     api_secret = env.get("BINANCE_API_SECRET", "")
@@ -57,7 +81,7 @@ def load_config(require_keys: bool = True) -> Config:
         raise SystemExit(
             "Set BINANCE_API_KEY and BINANCE_API_SECRET (see .env.example)."
         )
-    live = env.get("BINANCE_LIVE", "false").lower() in ("1", "true", "yes")
+    live = _flag(env, "BINANCE_LIVE")
     return Config(
         api_key=api_key,
         api_secret=api_secret,
@@ -69,4 +93,5 @@ def load_config(require_keys: bool = True) -> Config:
         band_length=int(env.get("BAND_LENGTH", "20")),
         band_k=float(env.get("BAND_K", "2")),
         tick_interval=env.get("TICK_INTERVAL", "1m"),
+        filters=load_filters(env),
     )

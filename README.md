@@ -16,6 +16,18 @@ The bands are 20 periods at 2 standard deviations on 30m closes. The bot checks 
 
 The exact rules are in `bot/strategy.py`.
 
+### Optional RSI / KDJ confirmation
+
+The 2022-23 bot also used RSI and KDJ, but that code was lost. They are back as optional filters on entries,
+scored on the same 30m candles as the bands, with the still-open candle included. Both are **off by default**, so the bot trades exactly as above until you switch one on in `.env`.
+
+- `RSI_FILTER=true`: RSI(14). A long opens only if RSI is at most `RSI_LONG_MAX` (45), and a short only if RSI is at least `RSI_SHORT_MIN` (55).
+- `KDJ_FILTER=true`: KDJ(9,3,3). A long opens only if K is above D (momentum turned up), and a short only if K is below D.
+
+With both on, both must agree. If a filter rejects a bounce, that setup is dropped and the side re-arms from scratch.
+Filters never block an exit or a stop loss. If there isn't enough history for a value, entries are blocked.
+The math is in `bot/indicators.py` (no TA library needed) and the rules are in `bot/filters.py`.
+
 ## Setup
 
 ```bash
@@ -33,6 +45,7 @@ Never commit keys. `.env` is git-ignored.
 python -m bot.run --check   # checks keys, prints balance and bands, places no orders
 python -m bot.run           # trades on demo (BINANCE_LIVE=false)
 python -m bot.backtest --days 30 --trades-csv trades.csv
+python -m bot.backtest --days 30 --compare   # no filter vs RSI vs KDJ vs both
 python -m pytest -q
 ```
 
