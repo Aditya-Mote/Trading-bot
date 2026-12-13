@@ -42,6 +42,26 @@ ever differs from what the bot expects. Logs go to `bot.log`.
 To trade with real money, set `BINANCE_LIVE=true` and use a live key. Give that key Futures permission only,
 with withdrawals off and IP-restricted to the server.
 
+## Backtest reports
+
+```bash
+python -m bot.backtest --days 30 --html report.html --trades-csv trades.csv --equity-csv equity.csv
+python -m bot.backtest --ticks-csv TRXUSDT-1m-2024-01.csv --html report.html   # offline, from a CSV
+python -m bot.backtest --synthetic --days 30 --html report.html                # random data, no network
+```
+
+The console summary and the HTML report show trade count, win rate, gross PnL, fees, net PnL, average win and loss,
+profit factor, max drawdown, losing streak, and results by side and exit reason. The HTML report adds an equity curve,
+a drawdown chart and every trade.
+
+The leverage table replays the same trades at 1x to 75x (`--leverages 5,10,29`). PnL in USDT does not change with leverage
+because the quantity is fixed. What changes is the margin each trade needs, the return on that margin, and how far price can
+move against a trade before it is liquidated (1/leverage minus `--mmr`, default 0.5%). Liquidations are checked against 1m
+closes, so wicks are missed and the real count can be higher. Funding fees are not included.
+
+`--ticks-csv` reads either the `data/` cache format (`open_ms,close`) or Binance kline CSVs such as the monthly files from
+data.binance.vision. Bands are built from the ticks unless you also pass `--bands-csv`.
+
 ## API notes (checked against Binance docs, Dec 2026)
 
 - Market data comes over `wss://<host>/market/ws/<symbol>@kline_1m`. The old `/ws/...` path was retired on 2026-04-23.
