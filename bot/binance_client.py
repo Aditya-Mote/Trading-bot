@@ -71,15 +71,27 @@ class FuturesClient:
 
     # ---------- account (signed) ----------
     def balance(self) -> list:
-        return self._request("GET", "/fapi/v2/balance", signed=True)
+        return self._request("GET", "/fapi/v3/balance", signed=True)
 
     def set_leverage(self, symbol: str, leverage: int):
         return self._request("POST", "/fapi/v1/leverage",
                              {"symbol": symbol, "leverage": leverage}, signed=True)
 
+    def max_leverage(self, symbol: str) -> int:
+        """Highest leverage allowed for the symbol (bracket 1's initialLeverage)."""
+        data = self._request("GET", "/fapi/v1/leverageBracket",
+                             {"symbol": symbol}, signed=True)
+        if isinstance(data, dict):
+            data = [data]
+        for row in data:
+            if row.get("symbol") == symbol:
+                return max(int(b["initialLeverage"]) for b in row["brackets"])
+        raise BinanceError(f"No leverage brackets returned for {symbol}")
+
     def position_amount(self, symbol: str) -> float:
         """Signed position size: >0 long, <0 short, 0 flat (one-way mode)."""
-        rows = self._request("GET", "/fapi/v2/positionRisk",
+        # v3 only lists symbols with a position or open orders; empty means flat.
+        rows = self._request("GET", "/fapi/v3/positionRisk",
                              {"symbol": symbol}, signed=True)
         return sum(float(r["positionAmt"]) for r in rows)
 

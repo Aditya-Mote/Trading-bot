@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import sys
+import threading
 import time
 
 import websocket
@@ -15,6 +16,15 @@ from .config import load_config
 from .strategy import BandBounceStrategy, bollinger
 
 log = logging.getLogger("bot")
+
+# Binance moved futures market streams to /market (legacy /ws retired 2026-04-23).
+# The docs don't say whether demo moved too, so fall back to /ws if /market is silent.
+WS_PATHS = ["/market/ws", "/ws"]
+NO_DATA_TIMEOUT_S = 60
+
+
+def stream_urls(ws_base: str, stream: str) -> list[str]:
+    return [f"{ws_base}{path}/{stream}" for path in WS_PATHS]
 
 
 def expected_amount(position: str, qty: float) -> float:
@@ -56,6 +66,7 @@ class Bot:
                     "Stopping so you can check it by hand.")
 
     def on_message(self, ws, message):
+        self.got_data = True
         k = json.loads(message).get("k", {})
         if not k.get("x"):  # only act when the candle has closed
             return
@@ -64,27 +75,44 @@ class Bot:
         except (BinanceError, RuntimeError) as e:
             log.error("%s", e)
             log.error("Stopping the bot.")
-            ws.keep_running = False
             self.stopped_with_error = True
+            ws.close()
         except Exception:
             log.exception("Unexpected error on tick; skipping it")
+
+    def on_open(self, ws):
+        self.got_data = False
+
+        def watchdog():
+            if not self.got_data and ws.keep_running:
+                log.warning("No data from %s after %ds", ws.url, NO_DATA_TIMEOUT_S)
+                ws.close()
+
+        threading.Timer(NO_DATA_TIMEOUT_S, watchdog).start()
 
     def run(self):
         self.stopped_with_error = False
         stream = f"{self.cfg.symbol.lower()}@kline_{self.cfg.tick_interval}"
-        url = f"{self.cfg.ws_url}/ws/{stream}"
+        urls = stream_urls(self.cfg.ws_url, stream)
+        i = 0
         while not self.stopped_with_error:
+            url = urls[i]
             log.info("Connecting to %s", url)
+            self.got_data = False
             ws = websocket.WebSocketApp(
                 url,
+                on_open=self.on_open,
                 on_message=self.on_message,
                 on_error=lambda ws, e: log.warning("websocket error: %s", e),
                 on_close=lambda ws, c, m: log.warning("websocket closed (%s %s)", c, m),
             )
             ws.run_forever(ping_interval=60, ping_timeout=20)
-            if not self.stopped_with_error:
-                log.info("Reconnecting in 5 s")
-                time.sleep(5)
+            if self.stopped_with_error:
+                break
+            if not self.got_data:
+                i = (i + 1) % len(urls)  # this path gave nothing, try the other
+            log.info("Reconnecting in 5 s")
+            time.sleep(5)
         sys.exit(1)
 
 
@@ -109,6 +137,12 @@ def main():
     position = client.position_amount(cfg.symbol)
     log.info("Open %s position: %g", cfg.symbol, position)
 
+    max_lev = client.max_leverage(cfg.symbol)
+    log.info("Max leverage for %s: %dx", cfg.symbol, max_lev)
+    if cfg.leverage > max_lev:
+        sys.exit(f"LEVERAGE={cfg.leverage} is above Binance's maximum of "
+                 f"{max_lev}x for {cfg.symbol}. Lower it in .env.")
+
     bot = Bot(cfg, client)
     lb, mid, ub = bot.bands()
     log.info("Bands on %s: lower=%.6f mid=%.6f upper=%.6f",
@@ -121,6 +155,7 @@ def main():
         sys.exit("There is already an open position on this symbol. Close it "
                  "first: the bot can't tell which stage of the strategy it was in.")
     client.set_leverage(cfg.symbol, cfg.leverage)
+    log.info("Leverage set to %dx", cfg.leverage)
     bot.run()
 
 

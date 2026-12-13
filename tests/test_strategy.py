@@ -97,3 +97,44 @@ def test_signed_request_has_signature(monkeypatch):
     c.market_order("TRXUSDT", "BUY", 740, reduce_only=True)
     assert "signature=" in seen["url"] and "reduceOnly=true" in seen["url"]
     assert c.session.headers["X-MBX-APIKEY"] == "key"
+
+
+def test_stream_urls_try_market_path_first():
+    from bot.run import stream_urls
+    assert stream_urls("wss://fstream.binance.com", "trxusdt@kline_1m") == [
+        "wss://fstream.binance.com/market/ws/trxusdt@kline_1m",
+        "wss://fstream.binance.com/ws/trxusdt@kline_1m",
+    ]
+
+
+def _fake_client(monkeypatch, payload):
+    c = FuturesClient("https://example.invalid", "key", "secret")
+    seen = {}
+
+    class R:
+        status_code = 200
+        def json(self):
+            return payload
+
+    def fake(method, url, timeout):
+        seen["url"] = url
+        return R()
+
+    monkeypatch.setattr(c.session, "request", fake)
+    return c, seen
+
+
+def test_v3_position_endpoint_and_empty_means_flat(monkeypatch):
+    c, seen = _fake_client(monkeypatch, [])
+    assert c.position_amount("TRXUSDT") == 0
+    assert "/fapi/v3/positionRisk" in seen["url"]
+
+
+def test_max_leverage_reads_brackets(monkeypatch):
+    payload = [{"symbol": "TRXUSDT", "brackets": [
+        {"bracket": 1, "initialLeverage": 75}, {"bracket": 2, "initialLeverage": 50}]}]
+    c, seen = _fake_client(monkeypatch, payload)
+    assert c.max_leverage("TRXUSDT") == 75
+    assert "/fapi/v1/leverageBracket" in seen["url"]
+    c, _ = _fake_client(monkeypatch, payload[0])  # single-object form
+    assert c.max_leverage("TRXUSDT") == 75

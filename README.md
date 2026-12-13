@@ -36,8 +36,14 @@ python -m bot.backtest --days 30 --trades-csv trades.csv
 python -m pytest -q
 ```
 
-On startup the bot stops if a position is already open on the symbol. It also stops if Binance's position
+On startup the bot checks that `LEVERAGE` is within Binance's maximum for the symbol, and it stops if a position is already open. It also stops if Binance's position
 ever differs from what the bot expects. Logs go to `bot.log`.
 
 To trade with real money, set `BINANCE_LIVE=true` and use a live key. Give that key Futures permission only,
 with withdrawals off and IP-restricted to the server.
+
+## API notes (checked against Binance docs, Dec 2026)
+
+- Market data comes over `wss://<host>/market/ws/<symbol>@kline_1m`. The old `/ws/...` path was retired on 2026-04-23.
+  If `/market` sends nothing for 60 seconds, the bot switches to the other path (the demo docs don't say which one demo uses).
+- Balance and position calls use `/fapi/v3/...`. The `v2` versions are deprecated.
