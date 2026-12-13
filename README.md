@@ -27,6 +27,10 @@ cp .env.example .env      # then put your DEMO API key and secret in .env
 To get demo keys, log in at https://demo.binance.com, open the futures page, then go to API Management and choose Create API.
 Never commit keys. `.env` is git-ignored.
 
+## Run on a server
+
+To run it 24/7 on a free Oracle Cloud VM with systemd, see [docs/DEPLOY_ORACLE.md](docs/DEPLOY_ORACLE.md).
+
 ## Run
 
 ```bash
