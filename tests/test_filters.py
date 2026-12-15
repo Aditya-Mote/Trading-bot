@@ -238,8 +238,8 @@ def test_backtest_flags_can_turn_env_filters_off(monkeypatch):
     monkeypatch.setenv("RSI_FILTER", "true")
     seen = []
     monkeypatch.setattr(backtest, "download", lambda *a: [])
-    monkeypatch.setattr(backtest, "simulate",
-                        lambda *a, filters, **k: (seen.append(filters), ([], BandBounceStrategy()))[1])
+    monkeypatch.setattr(backtest, "prepare",
+                        lambda ticks, bands, ms, length, k, filters, atr: (seen.append(filters), [])[1])
     monkeypatch.setattr(sys, "argv", ["backtest", "--no-rsi"])
     backtest.main()
     assert seen and not seen[0].use_rsi

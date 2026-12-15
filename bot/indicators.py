@@ -1,4 +1,4 @@
-"""RSI and KDJ, written out by hand so the bot needs no TA library.
+"""RSI, KDJ and ATR, written out by hand so the bot needs no TA library.
 
 Both are incremental: `update()` feeds a closed candle, `peek()` returns the
 value as if one more (still open) candle were added, without changing state.
@@ -121,6 +121,42 @@ def kdj(highs: list[float], lows: list[float], closes: list[float],
         n: int = 9, m1: int = 3, m2: int = 3):
     """(K, D, J) of the last bar, or None if there are fewer than n bars."""
     x = KDJ(n, m1, m2)
+    for h, l, c in zip(highs, lows, closes):
+        x.update(h, l, c)
+    return x.value
+
+
+class ATR:
+    """Average True Range with Wilder's smoothing, on closed candles.
+    TR = max(high - low, |high - prev close|, |low - prev close|)."""
+
+    def __init__(self, period: int = 14):
+        if period < 1:
+            raise ValueError("period must be >= 1")
+        self.period = period
+        self.prev_close = None
+        self.avg = 0.0
+        self.count = 0
+
+    def update(self, high: float, low: float, close: float):
+        if self.prev_close is None:
+            tr = high - low
+        else:
+            tr = max(high - low, abs(high - self.prev_close), abs(low - self.prev_close))
+        self.count += 1
+        n = min(self.count, self.period)
+        self.avg = (self.avg * (n - 1) + tr) / n
+        self.prev_close = close
+        return self.value
+
+    @property
+    def value(self):
+        return self.avg if self.count >= self.period else None
+
+
+def atr(highs: list[float], lows: list[float], closes: list[float], period: int = 14):
+    """ATR of the last bar, or None if there are fewer than `period` bars."""
+    x = ATR(period)
     for h, l, c in zip(highs, lows, closes):
         x.update(h, l, c)
     return x.value
