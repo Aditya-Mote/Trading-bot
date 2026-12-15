@@ -39,6 +39,13 @@ Optional confirmation (see filters.py): `step` takes `allow_long` and
 `allow_short`. If a bounce would open a trade on a side that is not allowed,
 the trade is skipped and that side is disarmed, so the cycle starts over.
 Both default to True, which is the original behaviour.
+
+Stop-loss options (`stop_mode`, `stop_mult`):
+  band  the original stop, measured from the moving reference price, with its
+        distance scaled by stop_mult (1.0 = 2 gap long, 1.5 gap short, as before)
+  atr   fixed at entry -/+ stop_mult * ATR of the band candles (pass `atr`)
+  pct   fixed at entry -/+ stop_mult percent
+Stops are checked on the same closed 1m prices as everything else.
 """
 
 from dataclasses import dataclass, field
@@ -64,7 +71,17 @@ class BandBounceStrategy:
     cur_level: int = 0
     skipped_long: int = 0    # bounces rejected by the entry filter
     skipped_short: int = 0
+    stop_mode: str = "band"  # "band", "atr" or "pct"
+    stop_mult: float = 1.0
+    entry_price: float = 0.0
+    stop_price: float = 0.0  # fixed stop for atr / pct modes
     log: list = field(default_factory=list)
+
+    def __post_init__(self):
+        if self.stop_mode not in STOP_MODES:
+            raise ValueError(f"stop_mode must be one of {STOP_MODES}")
+        if self.stop_mult <= 0:
+            raise ValueError("stop_mult must be above 0")
 
     @property
     def position(self) -> str:
@@ -78,11 +95,29 @@ class BandBounceStrategy:
         self.pre_level = -1
         self.cur_level = 0
 
+    def _fixed_stop(self, cp: float, direction: int, atr: float | None) -> float:
+        """Stop price for atr / pct modes; direction +1 long, -1 short."""
+        if self.stop_mode == "atr":
+            if atr is None:
+                raise ValueError("stop_mode 'atr' needs the atr argument")
+            dist = self.stop_mult * atr
+        else:
+            dist = cp * self.stop_mult / 100
+        return cp - direction * dist
+
+    def force_flat(self):
+        """Forget the open position (e.g. it was liquidated)."""
+        self.buy = self.sell = self.triggerl = self.triggers = 0
+        self._reset_levels()
+
     def step(self, cp: float, ub: float, lb: float,
-             allow_long: bool = True, allow_short: bool = True) -> list[Order]:
+             allow_long: bool = True, allow_short: bool = True,
+             atr: float | None = None) -> list[Order]:
         """Feed one price. Returns the orders to send, in order.
-        allow_long / allow_short gate new entries only, never exits."""
+        allow_long / allow_short gate new entries only, never exits.
+        atr is only needed with stop_mode="atr"."""
         orders: list[Order] = []
+        band_stop = self.stop_mode == "band"
         gap = (ub - lb) / 4
         lgap = (ub - lb) / 8
         stepped = (lambda: self.cur_level - 1 == self.pre_level)
@@ -102,6 +137,9 @@ class BandBounceStrategy:
                 if allow_long:
                     orders.append(Order("BUY", "open_long", False))
                     self.buy = 1
+                    self.entry_price = cp
+                    if not band_stop:
+                        self.stop_price = self._fixed_stop(cp, 1, atr)
                 else:  # filter said no: drop this setup, free the short side
                     self.skipped_long += 1
                     self.sell = 0
@@ -124,7 +162,9 @@ class BandBounceStrategy:
                 self.buy_price = cp
                 self.sell = self.buy = self.triggerl = 0
                 self._reset_levels()
-            if cp < self.buy_price - 2 * gap and self.buy == 1:
+            if self.buy == 1 and (
+                    cp < self.buy_price - 2 * gap * self.stop_mult if band_stop
+                    else cp <= self.stop_price):
                 orders.append(Order("SELL", "stop_long", True))
                 self.sell = self.buy = self.triggerl = 0
                 self._reset_levels()
@@ -144,6 +184,9 @@ class BandBounceStrategy:
                 if allow_short:
                     orders.append(Order("SELL", "open_short", False))
                     self.sell = 1
+                    self.entry_price = cp
+                    if not band_stop:
+                        self.stop_price = self._fixed_stop(cp, -1, atr)
                 else:
                     self.skipped_short += 1
                     self.buy = 0
@@ -166,12 +209,17 @@ class BandBounceStrategy:
                 self.sell_price = cp
                 self.buy = self.sell = self.triggers = 0
                 self._reset_levels()
-            if cp > self.sell_price + (lgap + gap) and self.sell == 1:
+            if self.sell == 1 and (
+                    cp > self.sell_price + (lgap + gap) * self.stop_mult if band_stop
+                    else cp >= self.stop_price):
                 orders.append(Order("BUY", "stop_short", True))
                 self.sell = self.buy = self.triggers = 0
                 self._reset_levels()
 
         return orders
+
+
+STOP_MODES = ("band", "atr", "pct")
 
 
 def bollinger(closes: list[float], k: float = 2.0) -> tuple[float, float, float]:

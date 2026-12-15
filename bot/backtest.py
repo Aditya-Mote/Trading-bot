@@ -1,29 +1,42 @@
 """Backtest the strategy on Binance futures history.
 
     python -m bot.backtest --days 30
-    python -m bot.backtest --days 90 --symbol BTCUSDT --quantity 0.01
+    python -m bot.backtest --days 90 --symbol BTCUSDT --notional 200
     python -m bot.backtest --days 30 --rsi --kdj     # with entry confirmation
     python -m bot.backtest --days 30 --compare       # all four filter combos
+    python -m bot.backtest --days 30 --stop atr --stop-mult 2 --leverage 5
+    python -m bot.backtest --sweep                   # many combos, train/test split
 
 Downloads public candles from live Binance (no API key needed), caches them in
 data/, then replays every 1m close through the same strategy the bot uses.
-Fills are assumed at the 1m close with a taker fee on each side.
+Fills are assumed at the 1m close with a taker fee on each side. An open
+position is liquidated if a 1m candle's high/low reaches the (approximate)
+liquidation price for the chosen leverage; the whole margin is then lost.
+
+--sweep runs every combination of symbols x band intervals x entry filters x
+stops x leverages. The days are split in two: settings are ranked on the first
+part (train) only, and the last part (test) shows how the best of them did on
+days they were not picked on. Only trust a combo that holds up in the test.
 """
 
 import argparse
 import csv
+import itertools
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .binance_client import FuturesClient
+from .binance_client import BinanceError, FuturesClient
 from .config import LIVE_REST, load_filters
 from .filters import ALLOW_ALL, EntryFilter, FilterSettings
-from .strategy import BandBounceStrategy, bollinger
+from .indicators import ATR
+from .strategy import STOP_MODES, BandBounceStrategy
 
 INTERVAL_MS = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000,
-               "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000}
+               "30m": 1_800_000, "1h": 3_600_000, "2h": 7_200_000,
+               "4h": 14_400_000}
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+DEFAULT_MMR = 0.01  # maintenance margin rate used for the liquidation price
 
 
 def download(client, symbol, interval, start_ms, end_ms):
@@ -56,89 +69,344 @@ def _hlc(row):
     return row
 
 
-def simulate(ticks, band_rows, band_ms, length=20, k=2.0, qty=740.0, fee=0.0005,
-             filters: FilterSettings | None = None):
-    """ticks: [(open_ms, close)] or [(open_ms, high, low, close)] of the tick
-    interval; band_rows: same for the band interval. filters: optional RSI/KDJ
-    entry confirmation, scored on the band-interval candles.
-    Returns (trades, strategy)."""
+def prepare(ticks, band_rows, band_ms, length=20, k=2.0,
+            filters: FilterSettings | None = None, atr_period=14):
+    """Work out everything that doesn't depend on the stop or the leverage,
+    once, so a sweep can replay it many times.
+
+    Returns [(t, tick_high, tick_low, close, upper, lower, allow_long,
+    allow_short, atr)] for every tick that has a full band behind it.
+    RSI/KDJ/ATR only see band candles that closed before the tick's candle;
+    the bands and filters also include the still-open candle, like the bot."""
     band = {r[0]: _hlc(r) for r in band_rows}
     band_times = sorted(band)
-    strat = BandBounceStrategy()
+    if len(band_times) < length:
+        return []
     filt = EntryFilter(filters) if filters and filters.enabled else None
-    fed = 0  # band candles already fed to the filter
-    trades, entry = [], None
-    first_usable = band_times[length - 1] if len(band_times) >= length else None
-    if first_usable is None:
-        return trades, strat
-    idx = 0
-    cur_bucket, hi, lo = None, None, None
+    atr = ATR(atr_period)
+    first_usable = band_times[length - 1]
+    out, fed, idx, prev = [], 0, 0, None
+    cur_bucket = hi = lo = None
+    shift = dev2 = 0.0  # mean and sum of squared deviations of the previous closes
+    n = length
     for row in ticks:
         t, th, tl, cp = _hlc(row)
         bucket = t - t % band_ms
-        if bucket != cur_bucket:  # new band candle: reset its running high/low
+        new_bucket = bucket != cur_bucket
+        if new_bucket:  # new band candle: reset its running high/low
             cur_bucket, hi, lo = bucket, th, tl
         else:
             hi, lo = max(hi, th), min(lo, tl)
         if bucket < first_usable:
             continue
-        while idx < len(band_times) and band_times[idx] < bucket:
-            idx += 1
-        prev = [band[x][3] for x in band_times[max(0, idx - (length - 1)):idx]]
-        if len(prev) < length - 1:
-            continue
-        lb, _, ub = bollinger(prev + [cp], k)
-        verdict = ALLOW_ALL
-        if filt:
+        if new_bucket:
+            while idx < len(band_times) and band_times[idx] < bucket:
+                idx += 1
             while fed < idx:  # feed only candles that closed before this one
                 _, h, l, c = band[band_times[fed]]
-                filt.update(h, l, c)
+                atr.update(h, l, c)
+                if filt:
+                    filt.update(h, l, c)
                 fed += 1
-            verdict = filt.check(hi, lo, cp)
-        for order in strat.step(cp, ub, lb, verdict.allow_long, verdict.allow_short):
+            prev = [band[x][3] for x in band_times[max(0, idx - (length - 1)):idx]]
+            if len(prev) == length - 1:
+                shift = sum(prev) / len(prev)
+                dev2 = sum((p - shift) ** 2 for p in prev)
+            else:
+                prev = None
+        if prev is None:
+            continue
+        # Bollinger over prev + [cp] (sample std), done in O(1) per tick.
+        d = cp - shift
+        mean = shift + d / n
+        var = (dev2 + d * d - d * d / n) / (n - 1)
+        sd = max(var, 0.0) ** 0.5
+        ub, lb = mean + k * sd, mean - k * sd
+        v = filt.check(hi, lo, cp) if filt else ALLOW_ALL
+        out.append((t, th, tl, cp, ub, lb, v.allow_long, v.allow_short, atr.value))
+    return out
+
+
+def replay(prepared, qty=740.0, notional=None, fee=0.0005, stop_mode="band",
+           stop_mult=1.0, leverage=None, mmr=DEFAULT_MMR):
+    """Run the strategy over prepare()'s output. Position size is `notional`
+    USDT per trade if given, else a fixed `qty`. leverage=None turns the
+    liquidation check off. Returns (trades, strategy)."""
+    strat = BandBounceStrategy(stop_mode=stop_mode, stop_mult=stop_mult)
+    trades, entry = [], None  # entry = (side, price, open_ms, qty, liq_price)
+    for t, th, tl, cp, ub, lb, al, ash, atr in prepared:
+        if entry and leverage:
+            side, price, t0, q, liq = entry
+            if (th >= liq) if side == "SELL" else (tl <= liq):
+                margin = price * q / leverage
+                trades.append(_trade(side, price, liq, t0, t, q, "liquidated",
+                                     -margin, fee * q * price))
+                strat.force_flat()
+                entry = None
+                continue
+        if atr is None and stop_mode == "atr":
+            al = ash = False  # no ATR yet, so no stop could be placed
+        for order in strat.step(cp, ub, lb, al, ash, atr):
             if not order.reduce_only:
-                entry = (order.side, cp, t)
+                q = notional / cp if notional else qty
+                liq = None
+                if leverage:
+                    move = 1 / leverage - mmr
+                    liq = cp * (1 - move) if order.side == "BUY" else cp * (1 + move)
+                entry = (order.side, cp, t, q, liq)
             elif entry:
-                side, price, t0 = entry
-                gross = (cp - price) * qty * (1 if side == "BUY" else -1)
-                cost = fee * qty * (price + cp)
-                trades.append({"side": "LONG" if side == "BUY" else "SHORT",
-                               "open_ms": t0, "close_ms": t, "entry": price,
-                               "exit": cp, "reason": order.reason,
-                               "pnl": gross - cost})
+                side, price, t0, q, _ = entry
+                gross = (cp - price) * q * (1 if side == "BUY" else -1)
+                trades.append(_trade(side, price, cp, t0, t, q, order.reason,
+                                     gross, fee * q * (price + cp)))
                 entry = None
     return trades, strat
 
 
-def summary(trades, leverage, qty):
+def _trade(side, entry, exit_, t0, t, q, reason, gross, fees):
+    return {"side": "LONG" if side == "BUY" else "SHORT", "open_ms": t0,
+            "close_ms": t, "entry": entry, "exit": exit_, "qty": q,
+            "reason": reason, "gross": gross, "fees": fees, "pnl": gross - fees}
+
+
+def simulate(ticks, band_rows, band_ms, length=20, k=2.0, qty=740.0, fee=0.0005,
+             filters: FilterSettings | None = None, stop_mode="band",
+             stop_mult=1.0, atr_period=14, leverage=None, notional=None,
+             mmr=DEFAULT_MMR):
+    """ticks: [(open_ms, close)] or [(open_ms, high, low, close)] of the tick
+    interval; band_rows: same for the band interval. filters: optional RSI/KDJ
+    entry confirmation, scored on the band-interval candles.
+    Returns (trades, strategy)."""
+    prepared = prepare(ticks, band_rows, band_ms, length, k, filters, atr_period)
+    return replay(prepared, qty, notional, fee, stop_mode, stop_mult, leverage, mmr)
+
+
+@dataclass
+class Stats:
+    trades: int = 0
+    wins: int = 0
+    stops: int = 0
+    liquidations: int = 0
+    gross: float = 0.0
+    fees: float = 0.0
+    net: float = 0.0
+    max_dd: float = 0.0
+    profit_factor: float = 0.0
+
+    @classmethod
+    def of(cls, trades):
+        s = cls(trades=len(trades))
+        equity = peak = 0.0
+        won = lost = 0.0
+        for t in trades:
+            s.wins += t["pnl"] > 0
+            s.stops += t["reason"].startswith("stop")
+            s.liquidations += t["reason"] == "liquidated"
+            s.gross += t["gross"]
+            s.fees += t["fees"]
+            s.net += t["pnl"]
+            won += max(t["pnl"], 0)
+            lost += max(-t["pnl"], 0)
+            equity += t["pnl"]
+            peak = max(peak, equity)
+            s.max_dd = max(s.max_dd, peak - equity)
+        s.profit_factor = won / lost if lost else float("inf") if won else 0.0
+        return s
+
+    @property
+    def win_rate(self):
+        return self.wins / self.trades if self.trades else 0.0
+
+
+def summary(trades, leverage, qty=None):
     if not trades:
         return "No trades."
-    pnl = [t["pnl"] for t in trades]
-    total, wins = sum(pnl), sum(p > 0 for p in pnl)
-    equity, peak, dd = 0.0, 0.0, 0.0
-    for p in pnl:
-        equity += p
-        peak = max(peak, equity)
-        dd = max(dd, peak - equity)
-    margin = trades[0]["entry"] * qty / leverage
-    stops = sum(t["reason"].startswith("stop") for t in trades)
-    return (f"Trades: {len(trades)}  wins: {wins} ({wins / len(trades):.0%})  "
-            f"stop-losses: {stops}\n"
-            f"Net PnL after fees: {total:.2f} USDT  "
-            f"max drawdown: {dd:.2f} USDT\n"
+    s = Stats.of(trades)
+    margin = trades[0]["entry"] * trades[0]["qty"] / leverage
+    return (f"Trades: {s.trades}  wins: {s.wins} ({s.win_rate:.0%})  "
+            f"stop-losses: {s.stops}  liquidations: {s.liquidations}\n"
+            f"Net PnL after fees: {s.net:.2f} USDT  (before fees {s.gross:.2f}, "
+            f"fees {s.fees:.2f})  max drawdown: {s.max_dd:.2f} USDT\n"
             f"Margin per trade at {leverage}x: ~{margin:.2f} USDT "
-            f"-> net return on margin {total / margin:.0%}")
+            f"-> net return on margin {s.net / margin:.0%}")
 
+
+# ---------------------------------------------------------------- sweep
+
+FILTER_CHOICES = {"off": (False, False), "rsi": (True, False),
+                  "kdj": (False, True), "rsi+kdj": (True, True)}
+
+
+def parse_stop(text):
+    """'band:1.5' / 'atr:2' / 'pct:1' -> ('band', 1.5)."""
+    mode, _, mult = text.partition(":")
+    if mode not in STOP_MODES:
+        raise argparse.ArgumentTypeError(f"stop mode must be one of {STOP_MODES}")
+    return mode, float(mult or 1)
+
+
+def _csv_list(text):
+    return [x.strip() for x in text.split(",") if x.strip()]
+
+
+def sweep(a, base_filters, client):
+    symbols = [s.upper() for s in _csv_list(a.symbols)]
+    intervals = _csv_list(a.band_intervals)
+    filter_names = _csv_list(a.filters)
+    stops = [parse_stop(s) for s in _csv_list(a.stops)]
+    leverages = [int(x) for x in _csv_list(a.leverages)]
+    for name in filter_names:
+        if name not in FILTER_CHOICES:
+            raise SystemExit(f"--filters: '{name}' is not one of {list(FILTER_CHOICES)}")
+    for iv in intervals:
+        if iv not in INTERVAL_MS:
+            raise SystemExit(f"--band-intervals: '{iv}' is not one of {list(INTERVAL_MS)}")
+
+    end = int(time.time() * 1000) // 3_600_000 * 3_600_000
+    start = end - a.days * 86_400_000
+    start -= start % max(INTERVAL_MS[i] for i in intervals)
+    split = start + int((end - start) * a.train_frac)
+    split -= split % 60_000
+    print(f"Sweep over {a.days} days. Train: first {a.train_frac:.0%} "
+          f"({(split - start) / 86_400_000:.0f} days), test: the rest "
+          f"({(end - split) / 86_400_000:.0f} days).")
+    n_combos = (len(symbols) * len(intervals) * len(filter_names) * len(stops)
+                * len(leverages))
+    print(f"{n_combos} combinations. Fee {a.fee:.3%} per side.")
+
+    notional = a.notional
+    rows = []
+    for sym in symbols:
+        print(f"\nDownloading {sym}...", flush=True)
+        try:
+            ticks = download(client, sym, a.tick_interval, start, end)
+        except BinanceError as e:
+            print(f"  skipped {sym}: {e}")
+            continue
+        if not ticks:
+            print(f"  skipped {sym}: no candles")
+            continue
+        if notional is None:  # same size as the bot's QUANTITY on the first coin
+            notional = a.quantity * ticks[0][3]
+            print(f"  Position size: {notional:.2f} USDT per trade "
+                  f"(--quantity {a.quantity:g} x {ticks[0][3]:g}); "
+                  "change with --notional")
+        for iv in intervals:
+            band_ms = INTERVAL_MS[iv]
+            warmup = max(a.band_length, base_filters.history, 10 * a.atr_period) + 1
+            bands = download(client, sym, iv, start - warmup * band_ms, end)
+            for fname in filter_names:
+                use_rsi, use_kdj = FILTER_CHOICES[fname]
+                f = replace(base_filters, use_rsi=use_rsi, use_kdj=use_kdj)
+                prep = prepare(ticks, bands, band_ms, a.band_length, a.band_k, f,
+                               a.atr_period)
+                for (mode, mult), lev in itertools.product(stops, leverages):
+                    trades, _ = replay(prep, notional=notional, fee=a.fee,
+                                       stop_mode=mode, stop_mult=mult,
+                                       leverage=lev, mmr=a.mmr)
+                    tr = Stats.of([t for t in trades if t["open_ms"] < split])
+                    te = Stats.of([t for t in trades if t["open_ms"] >= split])
+                    rows.append({"symbol": sym, "band": iv, "filter": fname,
+                                 "stop": f"{mode}:{mult:g}", "leverage": lev,
+                                 "train": tr, "test": te})
+                print(f"  {sym} {iv} {fname}: done", flush=True)
+    if not rows:
+        raise SystemExit("Nothing to compare.")
+    _print_sweep(rows, a, notional)
+
+
+def _row_text(r, notional):
+    tr, te = r["train"], r["test"]
+    margin = notional / r["leverage"]
+
+    def cell(s):
+        return (f"{s.trades:4d} {s.win_rate:4.0%} {s.net:8.2f} "
+                f"{s.max_dd:7.2f} {s.liquidations:3d}")
+    return (f"{r['symbol']:9s} {r['band']:4s} {r['filter']:7s} {r['stop']:8s} "
+            f"{r['leverage']:3d}x | {cell(tr)} | {cell(te)} | "
+            f"{te.net / margin:6.0%}")
+
+
+def _print_sweep(rows, a, notional):
+    head = (f"{'symbol':9s} {'band':4s} {'filter':7s} {'stop':8s} {'lev':>4s} | "
+            f"{'trd':>4s} {'win':>4s} {'net':>8s} {'maxDD':>7s} {'liq':>3s} | "
+            f"{'trd':>4s} {'win':>4s} {'net':>8s} {'maxDD':>7s} {'liq':>3s} | "
+            f"{'test ROM':>8s}")
+    title = (f"{'':38s}|{'TRAIN (picked on this)':^31s}|"
+             f"{'TEST (unseen days)':^31s}|")
+    ranked = sorted((r for r in rows if r["train"].trades >= a.min_trades),
+                    key=lambda r: r["train"].net, reverse=True)
+    print(f"\nAll PnL in USDT after fees, {notional:.2f} USDT per trade. "
+          "test ROM = test net / margin per trade.")
+    print(f"\n== Top {a.top} by TRAIN net PnL (at least {a.min_trades} train trades) ==")
+    print(title)
+    print(head)
+    for r in ranked[:a.top]:
+        print(_row_text(r, notional))
+
+    base = [r for r in rows if r["stop"] == "band:1" and r["filter"] == "off"
+            and r["leverage"] == rows[0]["leverage"]]
+    if base:
+        print(f"\n== Original settings (no filter, original stop, "
+              f"{rows[0]['leverage']}x) for reference ==")
+        print(head)
+        for r in base:
+            print(_row_text(r, notional))
+
+    good_train = [r for r in ranked if r["train"].net > 0]
+    both = [r for r in good_train if r["test"].net > 0]
+    print(f"\n{len(rows)} combos run, {len(ranked)} with enough train trades.")
+    print(f"Profitable in train: {len(good_train)}. Of those, also profitable "
+          f"in test: {len(both)}.")
+    if ranked:
+        top = ranked[:a.top]
+        held = sum(r["test"].net > 0 for r in top)
+        print(f"Top {len(top)} by train: {held} stayed profitable in test.")
+    print("A combo only counts if it wins in BOTH parts with a decent number of "
+          "trades. With this many combos, some will win in train by luck alone.")
+
+    if a.sweep_csv:
+        fields = ["trades", "wins", "stops", "liquidations", "gross", "fees",
+                  "net", "max_dd", "profit_factor"]
+        with open(a.sweep_csv, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["symbol", "band", "filter", "stop", "leverage"]
+                       + [f"train_{x}" for x in fields]
+                       + [f"test_{x}" for x in fields])
+            for r in rows:
+                w.writerow([r["symbol"], r["band"], r["filter"], r["stop"],
+                            r["leverage"]]
+                           + [round(getattr(r["train"], x), 6) for x in fields]
+                           + [round(getattr(r["test"], x), 6) for x in fields])
+        print(f"Wrote all {len(rows)} combos to {a.sweep_csv}")
+
+
+# ---------------------------------------------------------------- main
 
 def main():
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(
+        description="Backtest the band strategy on Binance futures history.")
     p.add_argument("--symbol", default="TRXUSDT")
-    p.add_argument("--days", type=int, default=30)
-    p.add_argument("--quantity", type=float, default=740)
+    p.add_argument("--days", type=int, default=None,
+                   help="days of history (default 30, or 90 with --sweep)")
+    p.add_argument("--quantity", type=float, default=740,
+                   help="fixed coins per trade (ignored if --notional is set)")
+    p.add_argument("--notional", type=float,
+                   help="USDT per trade instead of a fixed quantity")
     p.add_argument("--leverage", type=int, default=29)
+    p.add_argument("--mmr", type=float, default=DEFAULT_MMR,
+                   help="maintenance margin rate for the liquidation price")
     p.add_argument("--band-interval", default="30m")
+    p.add_argument("--band-length", type=int, default=20)
+    p.add_argument("--band-k", type=float, default=2.0)
     p.add_argument("--tick-interval", default="1m")
     p.add_argument("--fee", type=float, default=0.0005, help="taker fee per side")
+    p.add_argument("--stop", default="band", choices=STOP_MODES,
+                   help="band = original, atr = entry -/+ mult x ATR, "
+                        "pct = entry -/+ mult percent")
+    p.add_argument("--stop-mult", type=float, default=1.0,
+                   help="band: scale of the original stop; atr: ATRs; pct: percent")
+    p.add_argument("--atr-period", type=int, default=14)
     p.add_argument("--trades-csv", help="write every trade to this CSV (the last run with --compare)")
     p.add_argument("--rsi", action=argparse.BooleanOptionalAction,
                    help="confirm entries with RSI (default: RSI_FILTER in .env)")
@@ -146,31 +414,58 @@ def main():
                    help="confirm entries with KDJ (default: KDJ_FILTER in .env)")
     p.add_argument("--compare", action="store_true",
                    help="run no filter, RSI, KDJ and RSI+KDJ side by side")
+    g = p.add_argument_group("sweep")
+    g.add_argument("--sweep", action="store_true",
+                   help="run every combination below with a train/test split")
+    g.add_argument("--symbols", default="TRXUSDT,XRPUSDT,DOGEUSDT,ETHUSDT,BTCUSDT")
+    g.add_argument("--band-intervals", default="15m,30m,1h,4h")
+    g.add_argument("--filters", default="off,rsi",
+                   help="any of off,rsi,kdj,rsi+kdj")
+    g.add_argument("--stops", default="band:1,band:1.5,band:2,atr:1.5,atr:2,atr:3,pct:1,pct:2",
+                   help="mode:mult pairs")
+    g.add_argument("--leverages", default="29,10,5")
+    g.add_argument("--train-frac", type=float, default=2 / 3,
+                   help="share of the days used to rank combos (rest = test)")
+    g.add_argument("--min-trades", type=int, default=20,
+                   help="ignore combos with fewer train trades than this")
+    g.add_argument("--top", type=int, default=15)
+    g.add_argument("--sweep-csv", default="sweep.csv",
+                   help="write every combo's results here")
     a = p.parse_args()
+    if a.days is None:
+        a.days = 90 if a.sweep else 30
+    if not 0 < a.train_frac < 1:
+        raise SystemExit("--train-frac must be between 0 and 1")
     # Thresholds and periods come from .env / environment (see .env.example).
     base = load_filters()
+    client = FuturesClient(LIVE_REST)
+    if a.sweep:
+        sweep(a, base, client)
+        return
+
     chosen = replace(base,
                      use_rsi=base.use_rsi if a.rsi is None else a.rsi,
                      use_kdj=base.use_kdj if a.kdj is None else a.kdj)
-
-    client = FuturesClient(LIVE_REST)
     band_ms = INTERVAL_MS[a.band_interval]
     end = int(time.time() * 1000) // 60_000 * 60_000
     start = end - a.days * 86_400_000
     start -= start % band_ms  # begin on a band candle, so its high/low are complete
     print(f"Downloading {a.days} days of {a.symbol} candles...")
-    # Extra warm-up candles so RSI/KDJ have settled before the first tick.
-    warmup = max(20, base.history) + 1
+    # Extra warm-up candles so RSI/KDJ/ATR have settled before the first tick.
+    warmup = max(a.band_length, base.history, 10 * a.atr_period) + 1
     bands = download(client, a.symbol, a.band_interval, start - warmup * band_ms, end)
     ticks = download(client, a.symbol, a.tick_interval, start, end)
     runs = ([replace(base, use_rsi=r, use_kdj=k)
              for r, k in ((False, False), (True, False), (False, True), (True, True))]
             if a.compare else [chosen])
+    print(f"Stop: {a.stop} x{a.stop_mult:g}  leverage: {a.leverage}x")
+    trades = []
     for f in runs:
-        trades, strat = simulate(ticks, bands, band_ms, qty=a.quantity, fee=a.fee,
-                                 filters=f)
+        prep = prepare(ticks, bands, band_ms, a.band_length, a.band_k, f, a.atr_period)
+        trades, strat = replay(prep, a.quantity, a.notional, a.fee, a.stop,
+                               a.stop_mult, a.leverage, a.mmr)
         print(f"\n== Entry filters: {f.describe()} ==")
-        print(summary(trades, a.leverage, a.quantity))
+        print(summary(trades, a.leverage))
         if f.enabled:
             print(f"Bounces skipped by filter: {strat.skipped_long} long, "
                   f"{strat.skipped_short} short")

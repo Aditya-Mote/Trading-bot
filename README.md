@@ -28,6 +28,34 @@ With both on, both must agree. If a filter rejects a bounce, that setup is dropp
 Filters never block an exit or a stop loss. If there isn't enough history for a value, entries are blocked.
 The math is in `bot/indicators.py` (no TA library needed) and the rules are in `bot/filters.py`.
 
+### Stop-loss options
+
+`STOP_MODE` in `.env` (default `band`) picks the stop. The backtest takes the same thing as `--stop` / `--stop-mult`.
+
+- `band`: the original stop. `STOP_MULT` scales its distance (1 = original, 1.5 = 50% wider).
+- `atr`: fixed at entry minus (long) or plus (short) `STOP_MULT` x ATR(`ATR_PERIOD`) of the band candles.
+- `pct`: fixed at entry -/+ `STOP_MULT` percent.
+
+## Finding settings: the sweep
+
+```bash
+python -m bot.backtest --sweep
+```
+
+This downloads 90 days of TRX, XRP, DOGE, ETH and BTC and runs every combination of band interval (15m, 30m, 1h, 4h),
+entry filter (off, RSI), stop (band x1/1.5/2, ATR x1.5/2/3, 1%/2%) and leverage (29x, 10x, 5x). That is 960 runs and takes a few minutes.
+Every list can be changed (`--symbols`, `--band-intervals`, `--filters`, `--stops`, `--leverages`, `--days`).
+
+The days are split: combos are ranked on the first two thirds (train) and then shown on the last third (test), which played no part in picking them.
+**Only trust a combo that is profitable in both, with a decent number of trades.** With hundreds of combos, some will look great in train by luck alone.
+Every result is written to `sweep.csv`.
+
+Trades are sized in USDT (`--notional`, default: `--quantity` x the first coin's price, so the same size as the bot's TRX trades), so coins at different prices compare fairly.
+The backtest also models liquidation: if a 1m candle's high/low reaches the liquidation price for that leverage (maintenance margin rate `--mmr`, default 1%), the trade loses its whole margin.
+
+Leverage on its own doesn't change the PnL in USDT for the same position size. It changes how much margin is tied up, and how close the liquidation price is.
+At 29x a move of about 2.5% against the position liquidates it.
+
 ## Setup
 
 ```bash
@@ -47,6 +75,8 @@ python -m bot.run           # trades on demo (BINANCE_LIVE=false)
 python -m bot.backtest --days 30 --trades-csv trades.csv
 python -m bot.backtest --days 30 --compare   # no filter vs RSI vs KDJ vs both
 python -m bot.backtest --days 30 --no-rsi    # override RSI_FILTER from .env for one run
+python -m bot.backtest --days 30 --stop atr --stop-mult 2 --leverage 5 --band-interval 1h
+python -m bot.backtest --sweep               # many combos with a train/test split
 python -m pytest -q
 ```
 

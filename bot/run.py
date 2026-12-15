@@ -14,6 +14,7 @@ import websocket
 from .binance_client import BinanceError, FuturesClient
 from .config import load_config
 from .filters import ALLOW_ALL, EntryFilter
+from .indicators import atr
 from .strategy import BandBounceStrategy, bollinger
 
 log = logging.getLogger("bot")
@@ -36,7 +37,9 @@ class Bot:
     def __init__(self, cfg, client: FuturesClient):
         self.cfg = cfg
         self.client = client
-        self.strategy = BandBounceStrategy()
+        self.strategy = BandBounceStrategy(stop_mode=cfg.stop_mode,
+                                           stop_mult=cfg.stop_mult)
+        self.last_atr = None
 
     def market(self, last_price: float | None = None, tick_open_ms: int | None = None):
         """Bands and entry-filter verdict from the band-interval candles.
@@ -47,7 +50,10 @@ class Bot:
         just-finished candle is still treated as current. last_price replaces
         the current candle's close."""
         f = self.cfg.filters
-        limit = max(self.cfg.band_length, f.history + 1 if f.enabled else 0) + 1
+        use_atr = self.cfg.stop_mode == "atr"
+        limit = max(self.cfg.band_length, f.history + 1 if f.enabled else 0,
+                    10 * self.cfg.atr_period + 1 if use_atr else 0) + 1
+        limit = min(limit, 1500)
         rows = self.client.candles(self.cfg.symbol, self.cfg.band_interval, limit)
         if tick_open_ms is not None:
             rows = [r for r in rows if r[0] <= tick_open_ms]
@@ -60,6 +66,10 @@ class Bot:
         if f.enabled:
             closed = [r[1:] for r in rows[:-1]]
             verdict = EntryFilter.from_history(f, closed).check(h, l, c)
+        if use_atr:  # ATR of closed candles, as in the backtest
+            closed = rows[:-1]
+            self.last_atr = atr([r[1] for r in closed], [r[2] for r in closed],
+                                [r[3] for r in closed], self.cfg.atr_period)
         return lb, mid, ub, verdict
 
     def bands(self, last_price: float | None = None):
@@ -69,7 +79,10 @@ class Bot:
         lb, mid, ub, v = self.market(cp, tick_open_ms)
         st = self.strategy
         skips = st.skipped_long + st.skipped_short
-        orders = st.step(cp, ub, lb, v.allow_long, v.allow_short)
+        al, ash = v.allow_long, v.allow_short
+        if st.stop_mode == "atr" and self.last_atr is None:
+            al = ash = False  # can't place an ATR stop without an ATR
+        orders = st.step(cp, ub, lb, al, ash, self.last_atr)
         if st.skipped_long + st.skipped_short > skips:
             log.info("Bounce skipped: entry filter did not confirm (%s)", v.text())
         log.info("price=%.6f lower=%.6f mid=%.6f upper=%.6f pos=%s %s",
@@ -155,6 +168,8 @@ def main():
     log.info("Mode: %s  symbol=%s qty=%g leverage=%dx",
              "LIVE" if cfg.live else "DEMO", cfg.symbol, cfg.quantity, cfg.leverage)
     log.info("Entry filters: %s", cfg.filters.describe())
+    log.info("Stop: %s x%g%s", cfg.stop_mode, cfg.stop_mult,
+             f" (ATR {cfg.atr_period})" if cfg.stop_mode == "atr" else "")
     client = FuturesClient(cfg.rest_url, cfg.api_key, cfg.api_secret)
     client.sync_time()
 
