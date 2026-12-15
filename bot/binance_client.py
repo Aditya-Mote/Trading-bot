@@ -70,8 +70,8 @@ class FuturesClient:
         return [float(k[4]) for k in self.klines(symbol, interval, limit)]
 
     def candles(self, symbol: str, interval: str, limit: int):
-        """[(high, low, close)] oldest first; the last one is still open."""
-        return [(float(k[2]), float(k[3]), float(k[4]))
+        """[(open_ms, high, low, close)] oldest first; the last may still be open."""
+        return [(int(k[0]), float(k[2]), float(k[3]), float(k[4]))
                 for k in self.klines(symbol, interval, limit)]
 
     # ---------- account (signed) ----------

@@ -200,17 +200,46 @@ def test_live_bot_market_uses_open_candle(monkeypatch):
     monkeypatch.setenv("RSI_FILTER", "true")
     monkeypatch.setenv("KDJ_FILTER", "true")
     cfg = load_config()
-    rows = [(1 + 0.01 * math.sin(i / 5) + 0.002, 1 + 0.01 * math.sin(i / 5) - 0.002,
-             1 + 0.01 * math.sin(i / 5)) for i in range(300)]
+    m = 1_800_000
+    rows = [(i * m, 1 + 0.01 * math.sin(i / 5) + 0.002,
+             1 + 0.01 * math.sin(i / 5) - 0.002, 1 + 0.01 * math.sin(i / 5))
+            for i in range(400)]
+    # Binance already lists the next band candle (opened at 400*m) when the
+    # last 1m candle of candle 399 closes.
+    listed = rows + [(400 * m, 1.0, 1.0, 1.0)]
 
     class FakeClient:
         def candles(self, symbol, interval, limit):
-            assert limit == 300
-            return rows[-limit:]
+            assert limit >= cfg.filters.history + 1
+            return listed[-limit:]
 
-    lb, mid, ub, v = Bot(cfg, FakeClient()).market(0.95)
-    want = bollinger([r[2] for r in rows[-20:-1]] + [0.95])
+    tick_open = 399 * m + 29 * 60_000
+    lb, mid, ub, v = Bot(cfg, FakeClient()).market(0.95, tick_open)
+    want = bollinger([r[3] for r in rows[-20:-1]] + [0.95])
     assert (lb, mid, ub) == pytest.approx(want)
-    ref = EntryFilter.from_history(cfg.filters, rows[:-1]).check(
-        rows[-1][0], 0.95, 0.95)
+    used = listed[-(cfg.filters.history + 2):-2]  # history closed candles
+    ref = EntryFilter.from_history(cfg.filters, [r[1:] for r in used]).check(
+        rows[-1][1], 0.95, 0.95)
     assert (v.allow_long, v.allow_short, v.rsi) == (ref.allow_long, ref.allow_short, ref.rsi)
+
+
+def test_bad_filter_settings_stop_at_startup():
+    with pytest.raises(SystemExit):
+        load_filters({"RSI_LONG_MAX": "60", "RSI_SHORT_MIN": "40"})
+    with pytest.raises(SystemExit):
+        load_filters({"RSI_PERIOD": "5000"})
+    with pytest.raises(SystemExit):
+        load_filters({"KDJ_N": "0"})
+
+
+def test_backtest_flags_can_turn_env_filters_off(monkeypatch):
+    import sys
+    from bot import backtest
+    monkeypatch.setenv("RSI_FILTER", "true")
+    seen = []
+    monkeypatch.setattr(backtest, "download", lambda *a: [])
+    monkeypatch.setattr(backtest, "simulate",
+                        lambda *a, filters, **k: (seen.append(filters), ([], BandBounceStrategy()))[1])
+    monkeypatch.setattr(sys, "argv", ["backtest", "--no-rsi"])
+    backtest.main()
+    assert seen and not seen[0].use_rsi

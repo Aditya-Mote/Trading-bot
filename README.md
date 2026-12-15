@@ -46,6 +46,7 @@ python -m bot.run --check   # checks keys, prints balance and bands, places no o
 python -m bot.run           # trades on demo (BINANCE_LIVE=false)
 python -m bot.backtest --days 30 --trades-csv trades.csv
 python -m bot.backtest --days 30 --compare   # no filter vs RSI vs KDJ vs both
+python -m bot.backtest --days 30 --no-rsi    # override RSI_FILTER from .env for one run
 python -m pytest -q
 ```
 

@@ -60,7 +60,7 @@ def load_filters(env=None) -> FilterSettings:
     if env is None:
         _load_dotenv(ENV_PATH)
         env = os.environ
-    return FilterSettings(
+    s = FilterSettings(
         use_rsi=_flag(env, "RSI_FILTER"),
         rsi_period=int(env.get("RSI_PERIOD", "14")),
         rsi_long_max=float(env.get("RSI_LONG_MAX", "45")),
@@ -70,6 +70,11 @@ def load_filters(env=None) -> FilterSettings:
         kdj_m1=int(env.get("KDJ_M1", "3")),
         kdj_m2=int(env.get("KDJ_M2", "3")),
     )
+    try:
+        s.validate()
+    except ValueError as e:
+        raise SystemExit(f"Bad filter setting in .env: {e}")
+    return s
 
 
 def load_config(require_keys: bool = True) -> Config:

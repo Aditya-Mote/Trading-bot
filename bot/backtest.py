@@ -24,7 +24,6 @@ from .strategy import BandBounceStrategy, bollinger
 INTERVAL_MS = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000,
                "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000}
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-WARMUP = 200  # band candles downloaded before the start date
 
 
 def download(client, symbol, interval, start_ms, end_ms):
@@ -141,23 +140,28 @@ def main():
     p.add_argument("--tick-interval", default="1m")
     p.add_argument("--fee", type=float, default=0.0005, help="taker fee per side")
     p.add_argument("--trades-csv", help="write every trade to this CSV (the last run with --compare)")
-    p.add_argument("--rsi", action="store_true", help="confirm entries with RSI")
-    p.add_argument("--kdj", action="store_true", help="confirm entries with KDJ")
+    p.add_argument("--rsi", action=argparse.BooleanOptionalAction,
+                   help="confirm entries with RSI (default: RSI_FILTER in .env)")
+    p.add_argument("--kdj", action=argparse.BooleanOptionalAction,
+                   help="confirm entries with KDJ (default: KDJ_FILTER in .env)")
     p.add_argument("--compare", action="store_true",
                    help="run no filter, RSI, KDJ and RSI+KDJ side by side")
     a = p.parse_args()
     # Thresholds and periods come from .env / environment (see .env.example).
     base = load_filters()
-    chosen = replace(base, use_rsi=a.rsi or base.use_rsi,
-                     use_kdj=a.kdj or base.use_kdj)
+    chosen = replace(base,
+                     use_rsi=base.use_rsi if a.rsi is None else a.rsi,
+                     use_kdj=base.use_kdj if a.kdj is None else a.kdj)
 
     client = FuturesClient(LIVE_REST)
     band_ms = INTERVAL_MS[a.band_interval]
     end = int(time.time() * 1000) // 60_000 * 60_000
     start = end - a.days * 86_400_000
+    start -= start % band_ms  # begin on a band candle, so its high/low are complete
     print(f"Downloading {a.days} days of {a.symbol} candles...")
     # Extra warm-up candles so RSI/KDJ have settled before the first tick.
-    bands = download(client, a.symbol, a.band_interval, start - WARMUP * band_ms, end)
+    warmup = max(20, base.history) + 1
+    bands = download(client, a.symbol, a.band_interval, start - warmup * band_ms, end)
     ticks = download(client, a.symbol, a.tick_interval, start, end)
     runs = ([replace(base, use_rsi=r, use_kdj=k)
              for r, k in ((False, False), (True, False), (False, True), (True, True))]

@@ -22,8 +22,6 @@ log = logging.getLogger("bot")
 # The docs don't say whether demo moved too, so fall back to /ws if /market is silent.
 WS_PATHS = ["/market/ws", "/ws"]
 NO_DATA_TIMEOUT_S = 60
-# Candles fetched for RSI/KDJ so their smoothing has settled (Binance max is 1500).
-FILTER_HISTORY = 300
 
 
 def stream_urls(ws_base: str, stream: str) -> list[str]:
@@ -40,27 +38,35 @@ class Bot:
         self.client = client
         self.strategy = BandBounceStrategy()
 
-    def market(self, last_price: float | None = None):
+    def market(self, last_price: float | None = None, tick_open_ms: int | None = None):
         """Bands and entry-filter verdict from the band-interval candles.
-        The newest candle is still open; last_price replaces its close."""
+
+        The current band candle is the one that holds the tick (opened at or
+        before tick_open_ms), the same one the backtest uses. Right after a
+        30m boundary Binance already lists the next candle; it is dropped so the
+        just-finished candle is still treated as current. last_price replaces
+        the current candle's close."""
         f = self.cfg.filters
-        limit = max(self.cfg.band_length, FILTER_HISTORY if f.enabled else 0)
+        limit = max(self.cfg.band_length, f.history + 1 if f.enabled else 0) + 1
         rows = self.client.candles(self.cfg.symbol, self.cfg.band_interval, limit)
-        h, l, c = rows[-1]
+        if tick_open_ms is not None:
+            rows = [r for r in rows if r[0] <= tick_open_ms]
+        _, h, l, c = rows[-1]
         if last_price is not None:
             h, l, c = max(h, last_price), min(l, last_price), last_price
-        closes = [r[2] for r in rows[-self.cfg.band_length:-1]] + [c]
+        closes = [r[3] for r in rows[-self.cfg.band_length:-1]] + [c]
         lb, mid, ub = bollinger(closes, self.cfg.band_k)
         verdict = ALLOW_ALL
         if f.enabled:
-            verdict = EntryFilter.from_history(f, rows[:-1]).check(h, l, c)
+            closed = [r[1:] for r in rows[:-1]]
+            verdict = EntryFilter.from_history(f, closed).check(h, l, c)
         return lb, mid, ub, verdict
 
     def bands(self, last_price: float | None = None):
         return self.market(last_price)[:3]
 
-    def on_tick(self, cp: float):
-        lb, mid, ub, v = self.market(cp)
+    def on_tick(self, cp: float, tick_open_ms: int | None = None):
+        lb, mid, ub, v = self.market(cp, tick_open_ms)
         st = self.strategy
         skips = st.skipped_long + st.skipped_short
         orders = st.step(cp, ub, lb, v.allow_long, v.allow_short)
@@ -90,7 +96,7 @@ class Bot:
         if not k.get("x"):  # only act when the candle has closed
             return
         try:
-            self.on_tick(float(k["c"]))
+            self.on_tick(float(k["c"]), int(k["t"]))
         except (BinanceError, RuntimeError) as e:
             log.error("%s", e)
             log.error("Stopping the bot.")

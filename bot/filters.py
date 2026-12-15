@@ -35,6 +35,25 @@ class FilterSettings:
     def enabled(self) -> bool:
         return self.use_rsi or self.use_kdj
 
+    @property
+    def history(self) -> int:
+        """Closed candles to load so RSI/KDJ smoothing has settled.
+        Shared by the live bot and the backtest so both see the same values."""
+        need = max(10 * self.rsi_period, 10 * self.kdj_n * max(self.kdj_m1, self.kdj_m2))
+        return min(1400, max(200, need))
+
+    def validate(self) -> None:
+        if min(self.rsi_period, self.kdj_n, self.kdj_m1, self.kdj_m2) < 1:
+            raise ValueError("RSI_PERIOD, KDJ_N, KDJ_M1 and KDJ_M2 must be at least 1")
+        if max(self.rsi_period, self.kdj_n) * 2 > self.history:
+            raise ValueError("RSI_PERIOD / KDJ_N are too large for the "
+                             f"{self.history} candles the bot can load")
+        if not (0 <= self.rsi_long_max <= 100 and 0 <= self.rsi_short_min <= 100):
+            raise ValueError("RSI_LONG_MAX and RSI_SHORT_MIN must be between 0 and 100")
+        if self.rsi_long_max > self.rsi_short_min:
+            raise ValueError("RSI_LONG_MAX must not be above RSI_SHORT_MIN, "
+                             "or the same RSI would allow both a long and a short")
+
     def describe(self) -> str:
         parts = []
         if self.use_rsi:
