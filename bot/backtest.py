@@ -6,6 +6,7 @@
     python -m bot.backtest --days 30 --compare       # all four filter combos
     python -m bot.backtest --days 30 --stop atr --stop-mult 2 --leverage 5
     python -m bot.backtest --sweep                   # many combos, train/test split
+    python -m bot.backtest --sweep --strategies breakout --stops band:1,atr:2,trail:2,trail:3
 
 Downloads public candles from live Binance (no API key needed), caches them in
 data/, then replays every 1m close through the same strategy the bot uses.
@@ -29,25 +30,24 @@ from pathlib import Path
 from .binance_client import BinanceError, FuturesClient
 from .config import LIVE_REST, load_filters
 from .filters import ALLOW_ALL, EntryFilter, FilterSettings
+from .breakout import BREAKOUT_STOP_MODES, STRATEGIES, make_strategy, needs_atr
 from .indicators import ATR
-from .strategy import STOP_MODES, BandBounceStrategy
 
 INTERVAL_MS = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000,
                "30m": 1_800_000, "1h": 3_600_000, "2h": 7_200_000,
                "4h": 14_400_000}
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DEFAULT_MMR = 0.01  # maintenance margin rate used for the liquidation price
+DEFAULT_SWEEP_NOTIONAL = 250.0  # USDT per trade in a sweep, about the bot's TRX size
+STOP_MODES = BREAKOUT_STOP_MODES  # every mode; "trail" is breakout only
 
 
-def download(client, symbol, interval, start_ms, end_ms):
-    """Return [(open_time_ms, high, low, close)] for [start_ms, end_ms),
-    cached on disk."""
-    DATA_DIR.mkdir(exist_ok=True)
-    path = DATA_DIR / f"{symbol}_{interval}_{start_ms}_{end_ms}_hlc.csv"
-    if path.exists():
-        with path.open() as f:
-            return [(int(t), float(h), float(l), float(c))
-                    for t, h, l, c in csv.reader(f)]
+def _read_cache(path):
+    with path.open() as f:
+        return [(int(t), float(h), float(l), float(c)) for t, h, l, c in csv.reader(f)]
+
+
+def _fetch(client, symbol, interval, start_ms, end_ms):
     rows, cursor = [], start_ms
     while cursor < end_ms:
         batch = client.klines(symbol, interval, 1500, cursor, end_ms - 1)
@@ -56,6 +56,31 @@ def download(client, symbol, interval, start_ms, end_ms):
         rows += [(int(k[0]), float(k[2]), float(k[3]), float(k[4])) for k in batch]
         cursor = int(batch[-1][0]) + INTERVAL_MS[interval]
         time.sleep(0.2)
+    return rows
+
+
+def download(client, symbol, interval, start_ms, end_ms):
+    """Return [(open_time_ms, high, low, close)] for [start_ms, end_ms),
+    cached on disk. An older cache file that starts early enough is reused,
+    and only the candles after it are downloaded."""
+    DATA_DIR.mkdir(exist_ok=True)
+    path = DATA_DIR / f"{symbol}_{interval}_{start_ms}_{end_ms}_hlc.csv"
+    if path.exists():
+        return _read_cache(path)
+    best = None  # cached file covering start_ms that reaches furthest
+    for old in DATA_DIR.glob(f"{symbol}_{interval}_*_*_hlc.csv"):
+        try:
+            c_start, c_end = (int(x) for x in old.stem.split("_")[2:4])
+        except ValueError:
+            continue
+        if c_start <= start_ms < c_end and (best is None or c_end > best[1]):
+            best = (old, c_end)
+    rows = []
+    fetch_from = start_ms
+    if best:
+        rows = [r for r in _read_cache(best[0]) if start_ms <= r[0] < end_ms]
+        fetch_from = min(best[1], end_ms)
+    rows += _fetch(client, symbol, interval, fetch_from, end_ms)
     with path.open("w", newline="") as f:
         csv.writer(f).writerows(rows)
     return rows
@@ -128,11 +153,11 @@ def prepare(ticks, band_rows, band_ms, length=20, k=2.0,
 
 
 def replay(prepared, qty=740.0, notional=None, fee=0.0005, stop_mode="band",
-           stop_mult=1.0, leverage=None, mmr=DEFAULT_MMR):
+           stop_mult=1.0, leverage=None, mmr=DEFAULT_MMR, strategy="bounce"):
     """Run the strategy over prepare()'s output. Position size is `notional`
     USDT per trade if given, else a fixed `qty`. leverage=None turns the
     liquidation check off. Returns (trades, strategy)."""
-    strat = BandBounceStrategy(stop_mode=stop_mode, stop_mult=stop_mult)
+    strat = make_strategy(strategy, stop_mode, stop_mult)
     trades, entry = [], None  # entry = (side, price, open_ms, qty, liq_price)
     for t, th, tl, cp, ub, lb, al, ash, atr in prepared:
         if entry and leverage:
@@ -144,7 +169,7 @@ def replay(prepared, qty=740.0, notional=None, fee=0.0005, stop_mode="band",
                 strat.force_flat()
                 entry = None
                 continue
-        if atr is None and stop_mode == "atr":
+        if atr is None and needs_atr(stop_mode):
             al = ash = False  # no ATR yet, so no stop could be placed
         for order in strat.step(cp, ub, lb, al, ash, atr):
             if not order.reduce_only:
@@ -172,13 +197,14 @@ def _trade(side, entry, exit_, t0, t, q, reason, gross, fees):
 def simulate(ticks, band_rows, band_ms, length=20, k=2.0, qty=740.0, fee=0.0005,
              filters: FilterSettings | None = None, stop_mode="band",
              stop_mult=1.0, atr_period=14, leverage=None, notional=None,
-             mmr=DEFAULT_MMR):
+             mmr=DEFAULT_MMR, strategy="bounce"):
     """ticks: [(open_ms, close)] or [(open_ms, high, low, close)] of the tick
     interval; band_rows: same for the band interval. filters: optional RSI/KDJ
     entry confirmation, scored on the band-interval candles.
     Returns (trades, strategy)."""
     prepared = prepare(ticks, band_rows, band_ms, length, k, filters, atr_period)
-    return replay(prepared, qty, notional, fee, stop_mode, stop_mult, leverage, mmr)
+    return replay(prepared, qty, notional, fee, stop_mode, stop_mult, leverage,
+                  mmr, strategy)
 
 
 @dataclass
@@ -255,6 +281,13 @@ def sweep(a, base_filters, client):
     filter_names = _csv_list(a.filters)
     stops = [parse_stop(s) for s in _csv_list(a.stops)]
     leverages = [int(x) for x in _csv_list(a.leverages)]
+    strategies = _csv_list(a.strategies)
+    for name in strategies:
+        if name not in STRATEGIES:
+            raise SystemExit(f"--strategies: '{name}' is not one of {list(STRATEGIES)}")
+    # trailing stops only exist for the breakout strategy
+    pairs = [(st, stop) for st in strategies for stop in stops
+             if not (st == "bounce" and stop[0] == "trail")]
     for name in filter_names:
         if name not in FILTER_CHOICES:
             raise SystemExit(f"--filters: '{name}' is not one of {list(FILTER_CHOICES)}")
@@ -270,11 +303,12 @@ def sweep(a, base_filters, client):
     print(f"Sweep over {a.days} days. Train: first {a.train_frac:.0%} "
           f"({(split - start) / 86_400_000:.0f} days), test: the rest "
           f"({(end - split) / 86_400_000:.0f} days).")
-    n_combos = (len(symbols) * len(intervals) * len(filter_names) * len(stops)
+    n_combos = (len(symbols) * len(intervals) * len(filter_names) * len(pairs)
                 * len(leverages))
     print(f"{n_combos} combinations. Fee {a.fee:.3%} per side.")
 
-    notional = a.notional
+    notional = a.notional or DEFAULT_SWEEP_NOTIONAL
+    print(f"Position size: {notional:.2f} USDT per trade (change with --notional).")
     rows = []
     for sym in symbols:
         print(f"\nDownloading {sym}...", flush=True)
@@ -286,11 +320,6 @@ def sweep(a, base_filters, client):
         if not ticks:
             print(f"  skipped {sym}: no candles")
             continue
-        if notional is None:  # same size as the bot's QUANTITY on the first coin
-            notional = a.quantity * ticks[0][3]
-            print(f"  Position size: {notional:.2f} USDT per trade "
-                  f"(--quantity {a.quantity:g} x {ticks[0][3]:g}); "
-                  "change with --notional")
         for iv in intervals:
             band_ms = INTERVAL_MS[iv]
             warmup = max(a.band_length, base_filters.history, 10 * a.atr_period) + 1
@@ -300,13 +329,14 @@ def sweep(a, base_filters, client):
                 f = replace(base_filters, use_rsi=use_rsi, use_kdj=use_kdj)
                 prep = prepare(ticks, bands, band_ms, a.band_length, a.band_k, f,
                                a.atr_period)
-                for (mode, mult), lev in itertools.product(stops, leverages):
+                for (st, (mode, mult)), lev in itertools.product(pairs, leverages):
                     trades, _ = replay(prep, notional=notional, fee=a.fee,
                                        stop_mode=mode, stop_mult=mult,
-                                       leverage=lev, mmr=a.mmr)
+                                       leverage=lev, mmr=a.mmr, strategy=st)
                     tr = Stats.of([t for t in trades if t["open_ms"] < split])
                     te = Stats.of([t for t in trades if t["open_ms"] >= split])
-                    rows.append({"symbol": sym, "band": iv, "filter": fname,
+                    rows.append({"strategy": st, "symbol": sym, "band": iv,
+                                 "filter": fname,
                                  "stop": f"{mode}:{mult:g}", "leverage": lev,
                                  "train": tr, "test": te})
                 print(f"  {sym} {iv} {fname}: done", flush=True)
@@ -322,17 +352,18 @@ def _row_text(r, notional):
     def cell(s):
         return (f"{s.trades:4d} {s.win_rate:4.0%} {s.net:8.2f} "
                 f"{s.max_dd:7.2f} {s.liquidations:3d}")
-    return (f"{r['symbol']:9s} {r['band']:4s} {r['filter']:7s} {r['stop']:8s} "
+    return (f"{r['strategy'][:8]:8s} {r['symbol']:9s} {r['band']:4s} "
+            f"{r['filter']:7s} {r['stop']:8s} "
             f"{r['leverage']:3d}x | {cell(tr)} | {cell(te)} | "
             f"{te.net / margin:6.0%}")
 
 
 def _print_sweep(rows, a, notional):
-    head = (f"{'symbol':9s} {'band':4s} {'filter':7s} {'stop':8s} {'lev':>4s} | "
+    head = (f"{'strategy':8s} {'symbol':9s} {'band':4s} {'filter':7s} {'stop':8s} {'lev':>4s} | "
             f"{'trd':>4s} {'win':>4s} {'net':>8s} {'maxDD':>7s} {'liq':>3s} | "
             f"{'trd':>4s} {'win':>4s} {'net':>8s} {'maxDD':>7s} {'liq':>3s} | "
             f"{'test ROM':>8s}")
-    title = (f"{'':38s}|{'TRAIN (picked on this)':^31s}|"
+    title = (f"{'':47s}|{'TRAIN (picked on this)':^31s}|"
              f"{'TEST (unseen days)':^31s}|")
     ranked = sorted((r for r in rows if r["train"].trades >= a.min_trades),
                     key=lambda r: r["train"].net, reverse=True)
@@ -345,7 +376,7 @@ def _print_sweep(rows, a, notional):
         print(_row_text(r, notional))
 
     base = [r for r in rows if r["stop"] == "band:1" and r["filter"] == "off"
-            and r["leverage"] == rows[0]["leverage"]]
+            and r["leverage"] == rows[0]["leverage"] and r["strategy"] == "bounce"]
     if base:
         print(f"\n== Original settings (no filter, original stop, "
               f"{rows[0]['leverage']}x) for reference ==")
@@ -370,11 +401,11 @@ def _print_sweep(rows, a, notional):
                   "net", "max_dd", "profit_factor"]
         with open(a.sweep_csv, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["symbol", "band", "filter", "stop", "leverage"]
+            w.writerow(["strategy", "symbol", "band", "filter", "stop", "leverage"]
                        + [f"train_{x}" for x in fields]
                        + [f"test_{x}" for x in fields])
             for r in rows:
-                w.writerow([r["symbol"], r["band"], r["filter"], r["stop"],
+                w.writerow([r["strategy"], r["symbol"], r["band"], r["filter"], r["stop"],
                             r["leverage"]]
                            + [round(getattr(r["train"], x), 6) for x in fields]
                            + [round(getattr(r["test"], x), 6) for x in fields])
@@ -392,7 +423,8 @@ def main():
     p.add_argument("--quantity", type=float, default=740,
                    help="fixed coins per trade (ignored if --notional is set)")
     p.add_argument("--notional", type=float,
-                   help="USDT per trade instead of a fixed quantity")
+                   help="USDT per trade instead of a fixed quantity "
+                        f"(a sweep defaults to {DEFAULT_SWEEP_NOTIONAL:g})")
     p.add_argument("--leverage", type=int, default=29)
     p.add_argument("--mmr", type=float, default=DEFAULT_MMR,
                    help="maintenance margin rate for the liquidation price")
@@ -401,9 +433,13 @@ def main():
     p.add_argument("--band-k", type=float, default=2.0)
     p.add_argument("--tick-interval", default="1m")
     p.add_argument("--fee", type=float, default=0.0005, help="taker fee per side")
+    p.add_argument("--strategy", default="bounce", choices=STRATEGIES,
+                   help="bounce = original (fade the band), breakout = trade "
+                        "closes outside the band, exit at the middle band")
     p.add_argument("--stop", default="band", choices=STOP_MODES,
-                   help="band = original, atr = entry -/+ mult x ATR, "
-                        "pct = entry -/+ mult percent")
+                   help="band = strategy's own stop, atr = entry -/+ mult x ATR, "
+                        "pct = entry -/+ mult percent, trail = trailing "
+                        "mult x ATR (breakout only)")
     p.add_argument("--stop-mult", type=float, default=1.0,
                    help="band: scale of the original stop; atr: ATRs; pct: percent")
     p.add_argument("--atr-period", type=int, default=14)
@@ -417,12 +453,14 @@ def main():
     g = p.add_argument_group("sweep")
     g.add_argument("--sweep", action="store_true",
                    help="run every combination below with a train/test split")
+    g.add_argument("--strategies", default="bounce",
+                   help="any of bounce,breakout")
     g.add_argument("--symbols", default="TRXUSDT,XRPUSDT,DOGEUSDT,ETHUSDT,BTCUSDT")
     g.add_argument("--band-intervals", default="15m,30m,1h,4h")
     g.add_argument("--filters", default="off,rsi",
                    help="any of off,rsi,kdj,rsi+kdj")
     g.add_argument("--stops", default="band:1,band:1.5,band:2,atr:1.5,atr:2,atr:3,pct:1,pct:2",
-                   help="mode:mult pairs")
+                   help="mode:mult pairs (trail:N is used by breakout only)")
     g.add_argument("--leverages", default="29,10,5")
     g.add_argument("--train-frac", type=float, default=2 / 3,
                    help="share of the days used to rank combos (rest = test)")
@@ -458,12 +496,15 @@ def main():
     runs = ([replace(base, use_rsi=r, use_kdj=k)
              for r, k in ((False, False), (True, False), (False, True), (True, True))]
             if a.compare else [chosen])
-    print(f"Stop: {a.stop} x{a.stop_mult:g}  leverage: {a.leverage}x")
+    if a.strategy == "bounce" and a.stop == "trail":
+        raise SystemExit("--stop trail only works with --strategy breakout")
+    print(f"Strategy: {a.strategy}  stop: {a.stop} x{a.stop_mult:g}  "
+          f"leverage: {a.leverage}x")
     trades = []
     for f in runs:
         prep = prepare(ticks, bands, band_ms, a.band_length, a.band_k, f, a.atr_period)
         trades, strat = replay(prep, a.quantity, a.notional, a.fee, a.stop,
-                               a.stop_mult, a.leverage, a.mmr)
+                               a.stop_mult, a.leverage, a.mmr, a.strategy)
         print(f"\n== Entry filters: {f.describe()} ==")
         print(summary(trades, a.leverage))
         if f.enabled:

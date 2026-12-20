@@ -143,13 +143,16 @@ def test_sweep_runs_offline_and_splits_train_test(monkeypatch, tmp_path, capsys)
     assert "TRAIN" in text and "TEST" in text and "Original settings" in text
     lines = out.read_text().splitlines()
     assert len(lines) == 1 + 2 * 2 * 2
-    assert lines[0].startswith("symbol,band,filter,stop,leverage,train_trades")
+    assert lines[0].startswith("strategy,symbol,band,filter,stop,leverage,train_trades")
 
 
 def test_stop_settings_from_env():
-    assert load_stop({}) == {"stop_mode": "band", "stop_mult": 1.0, "atr_period": 14}
+    assert load_stop({}) == {"strategy": "bounce", "stop_mode": "band",
+                             "stop_mult": 1.0, "atr_period": 14}
     assert load_stop({"STOP_MODE": "ATR", "STOP_MULT": "2.5"})["stop_mode"] == "atr"
-    for bad in ({"STOP_MODE": "x"}, {"STOP_MULT": "0"}, {"ATR_PERIOD": "abc"}):
+    assert load_stop({"STRATEGY": "breakout", "STOP_MODE": "trail"})["stop_mode"] == "trail"
+    for bad in ({"STOP_MODE": "x"}, {"STOP_MULT": "0"}, {"ATR_PERIOD": "abc"},
+                {"STOP_MODE": "trail"}, {"STRATEGY": "scalp"}):
         with pytest.raises(SystemExit):
             load_stop(bad)
 

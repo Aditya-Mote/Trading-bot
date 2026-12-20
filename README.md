@@ -28,6 +28,13 @@ With both on, both must agree. If a filter rejects a bounce, that setup is dropp
 Filters never block an exit or a stop loss. If there isn't enough history for a value, entries are blocked.
 The math is in `bot/indicators.py` (no TA library needed) and the rules are in `bot/filters.py`.
 
+### Breakout strategy (experimental)
+
+`STRATEGY=breakout` in `.env` (or `--strategy breakout` / `--strategies breakout` in the backtest) makes the opposite bet to the bounce.
+It goes long when price closes above the upper band and short when it closes below the lower band. It exits when price closes back across the middle band, or at the stop.
+After a trade ends, that side waits until price is back inside the band before it can trade again. Leave RSI/KDJ off with it: their thresholds were chosen for bounces.
+The code is in `bot/breakout.py`. A year of backtests showed the bounce strategy losing money even before fees, which is why this exists.
+
 ### Stop-loss options
 
 `STOP_MODE` in `.env` (default `band`) picks the stop. The backtest takes the same thing as `--stop` / `--stop-mult`.
@@ -35,6 +42,7 @@ The math is in `bot/indicators.py` (no TA library needed) and the rules are in `
 - `band`: the original stop. `STOP_MULT` scales its distance (1 = original, 1.5 = 50% wider).
 - `atr`: fixed at entry minus (long) or plus (short) `STOP_MULT` x ATR(`ATR_PERIOD`) of the band candles.
 - `pct`: fixed at entry -/+ `STOP_MULT` percent.
+- `trail` (breakout only): a trailing stop `STOP_MULT` x ATR behind the best close since entry.
 
 ## Finding settings: the sweep
 
@@ -50,7 +58,8 @@ The days are split: combos are ranked on the first two thirds (train) and then s
 **Only trust a combo that is profitable in both, with a decent number of trades.** With hundreds of combos, some will look great in train by luck alone.
 Every result is written to `sweep.csv`.
 
-Trades are sized in USDT (`--notional`, default: `--quantity` x the first coin's price, so the same size as the bot's TRX trades), so coins at different prices compare fairly.
+Trades are sized in USDT (`--notional`, default 250, about the bot's TRX size), so coins at different prices compare fairly.
+Add `--strategies bounce,breakout` to compare both strategies. Downloaded candles are cached in `data/`, and a later run only fetches what's new.
 The backtest also models liquidation: if a 1m candle's high/low reaches the liquidation price for that leverage (maintenance margin rate `--mmr`, default 1%), the trade loses its whole margin.
 
 Leverage on its own doesn't change the PnL in USDT for the same position size. It changes how much margin is tied up, and how close the liquidation price is.

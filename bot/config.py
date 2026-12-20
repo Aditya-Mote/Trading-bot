@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .filters import FilterSettings
-from .strategy import STOP_MODES
+from .breakout import BREAKOUT_STOP_MODES, STRATEGIES
 
 LIVE_REST = "https://fapi.binance.com"
 LIVE_WS = "wss://fstream.binance.com"
@@ -43,7 +43,8 @@ class Config:
     band_k: float
     tick_interval: str   # candle whose close drives each strategy step
     filters: FilterSettings = FilterSettings()  # RSI/KDJ entry confirmation
-    stop_mode: str = "band"   # band (original), atr or pct; see strategy.py
+    strategy: str = "bounce"  # bounce (original) or breakout; see breakout.py
+    stop_mode: str = "band"   # band, atr, pct, or trail (breakout only)
     stop_mult: float = 1.0
     atr_period: int = 14
 
@@ -108,9 +109,14 @@ def load_config(require_keys: bool = True) -> Config:
 
 
 def load_stop(env) -> dict:
+    strategy = env.get("STRATEGY", "bounce").lower()
+    if strategy not in STRATEGIES:
+        raise SystemExit(f"STRATEGY in .env must be one of {', '.join(STRATEGIES)}")
     mode = env.get("STOP_MODE", "band").lower()
-    if mode not in STOP_MODES:
-        raise SystemExit(f"STOP_MODE in .env must be one of {', '.join(STOP_MODES)}")
+    if mode not in BREAKOUT_STOP_MODES:
+        raise SystemExit(f"STOP_MODE in .env must be one of {', '.join(BREAKOUT_STOP_MODES)}")
+    if mode == "trail" and strategy != "breakout":
+        raise SystemExit("STOP_MODE=trail only works with STRATEGY=breakout")
     try:
         mult = float(env.get("STOP_MULT", "1"))
         period = int(env.get("ATR_PERIOD", "14"))
@@ -118,4 +124,5 @@ def load_stop(env) -> dict:
         raise SystemExit(f"Bad STOP_MULT / ATR_PERIOD in .env: {e}")
     if mult <= 0 or period < 1:
         raise SystemExit("STOP_MULT must be above 0 and ATR_PERIOD at least 1")
-    return {"stop_mode": mode, "stop_mult": mult, "atr_period": period}
+    return {"strategy": strategy, "stop_mode": mode, "stop_mult": mult,
+            "atr_period": period}

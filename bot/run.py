@@ -15,7 +15,8 @@ from .binance_client import BinanceError, FuturesClient
 from .config import load_config
 from .filters import ALLOW_ALL, EntryFilter
 from .indicators import atr
-from .strategy import BandBounceStrategy, bollinger
+from .breakout import make_strategy, needs_atr
+from .strategy import bollinger
 
 log = logging.getLogger("bot")
 
@@ -37,8 +38,7 @@ class Bot:
     def __init__(self, cfg, client: FuturesClient):
         self.cfg = cfg
         self.client = client
-        self.strategy = BandBounceStrategy(stop_mode=cfg.stop_mode,
-                                           stop_mult=cfg.stop_mult)
+        self.strategy = make_strategy(cfg.strategy, cfg.stop_mode, cfg.stop_mult)
         self.last_atr = None
 
     def market(self, last_price: float | None = None, tick_open_ms: int | None = None):
@@ -50,7 +50,7 @@ class Bot:
         just-finished candle is still treated as current. last_price replaces
         the current candle's close."""
         f = self.cfg.filters
-        use_atr = self.cfg.stop_mode == "atr"
+        use_atr = needs_atr(self.cfg.stop_mode)
         limit = max(self.cfg.band_length, f.history + 1 if f.enabled else 0,
                     10 * self.cfg.atr_period + 1 if use_atr else 0) + 1
         limit = min(limit, 1500)
@@ -80,7 +80,7 @@ class Bot:
         st = self.strategy
         skips = st.skipped_long + st.skipped_short
         al, ash = v.allow_long, v.allow_short
-        if st.stop_mode == "atr" and self.last_atr is None:
+        if needs_atr(st.stop_mode) and self.last_atr is None:
             al = ash = False  # can't place an ATR stop without an ATR
         orders = st.step(cp, ub, lb, al, ash, self.last_atr)
         if st.skipped_long + st.skipped_short > skips:
@@ -168,8 +168,9 @@ def main():
     log.info("Mode: %s  symbol=%s qty=%g leverage=%dx",
              "LIVE" if cfg.live else "DEMO", cfg.symbol, cfg.quantity, cfg.leverage)
     log.info("Entry filters: %s", cfg.filters.describe())
-    log.info("Stop: %s x%g%s", cfg.stop_mode, cfg.stop_mult,
-             f" (ATR {cfg.atr_period})" if cfg.stop_mode == "atr" else "")
+    log.info("Strategy: %s  stop: %s x%g%s", cfg.strategy, cfg.stop_mode,
+             cfg.stop_mult,
+             f" (ATR {cfg.atr_period})" if needs_atr(cfg.stop_mode) else "")
     client = FuturesClient(cfg.rest_url, cfg.api_key, cfg.api_secret)
     client.sync_time()
 
