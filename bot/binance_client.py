@@ -7,6 +7,8 @@ import hashlib
 import hmac
 import logging
 import time
+from dataclasses import dataclass
+from decimal import Decimal
 from urllib.parse import urlencode
 
 import requests
@@ -15,7 +17,20 @@ log = logging.getLogger(__name__)
 
 
 class BinanceError(Exception):
-    pass
+    def __init__(self, message: str, status: int = 0, retry_after: int = 0):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class Position:
+    quantity: float    # signed: >0 long, <0 short
+    entry: float
+    mark: float
+
+
+GET_ATTEMPTS = 4
 
 
 class FuturesClient:
@@ -30,6 +45,24 @@ class FuturesClient:
 
     # ---------- plumbing ----------
     def _request(self, method: str, path: str, params=None, signed=False):
+        """Send a request. Reads are retried after a network problem or rate limit.
+
+        Orders never are: a lost reply doesn't mean the order was lost."""
+        for attempt in range(1, GET_ATTEMPTS + 1):
+            last = method != "GET" or attempt == GET_ATTEMPTS
+            try:
+                return self._send(method, path, params, signed)
+            except requests.RequestException:
+                if last:
+                    raise
+                wait = 2 ** attempt
+            except BinanceError as e:
+                if last or not (e.status == 429 or e.status >= 500):
+                    raise
+                wait = max(e.retry_after, 2 ** attempt)
+            time.sleep(wait)
+
+    def _send(self, method: str, path: str, params, signed: bool):
         params = dict(params or {})
         if signed:
             params["timestamp"] = int(time.time() * 1000) + self.time_offset_ms
@@ -48,11 +81,15 @@ class FuturesClient:
         except ValueError:
             data = resp.text
         if resp.status_code >= 400:
-            raise BinanceError(f"{method} {path} -> {resp.status_code}: {data}")
+            raise BinanceError(f"{method} {path} -> {resp.status_code}: {data}",
+                               resp.status_code, int(resp.headers.get("Retry-After", 0)))
         return data
 
+    def server_time(self) -> int:
+        return self._request("GET", "/fapi/v1/time")["serverTime"]
+
     def sync_time(self) -> None:
-        server = self._request("GET", "/fapi/v1/time")["serverTime"]
+        server = self.server_time()
         self.time_offset_ms = server - int(time.time() * 1000)
         log.info("Clock offset vs Binance: %d ms", self.time_offset_ms)
 
@@ -74,7 +111,46 @@ class FuturesClient:
         return [(int(k[0]), float(k[2]), float(k[3]), float(k[4]))
                 for k in self.klines(symbol, interval, limit)]
 
+    def exchange_info(self) -> dict:
+        return self._request("GET", "/fapi/v1/exchangeInfo")
+
+    def mark_prices(self) -> dict[str, float]:
+        rows = self._request("GET", "/fapi/v1/premiumIndex")
+        return {r["symbol"]: float(r["markPrice"]) for r in rows}
+
+    def funding_history(self, symbol: str, start_ms: int, limit: int = 1000) -> list:
+        return self._request("GET", "/fapi/v1/fundingRate",
+                             {"symbol": symbol, "startTime": start_ms, "limit": limit})
+
     # ---------- account (signed) ----------
+    def positions(self) -> dict[str, Position]:
+        """Every open position (one-way mode)."""
+        rows = self._request("GET", "/fapi/v3/positionRisk", signed=True)
+        return {r["symbol"]: Position(float(r["positionAmt"]), float(r["entryPrice"]),
+                                      float(r["markPrice"]))
+                for r in rows if float(r["positionAmt"]) != 0}
+
+    def stop_orders(self) -> list[dict]:
+        """Every open conditional order on the account."""
+        return self._request("GET", "/fapi/v1/openAlgoOrders", signed=True)
+
+    def place_close_stop(self, symbol: str, side: str, trigger: str, client_id: str):
+        """A stop, held by Binance, that closes the whole position at the trigger."""
+        return self._request("POST", "/fapi/v1/algoOrder", {
+            "algoType": "CONDITIONAL", "symbol": symbol, "side": side,
+            "type": "STOP_MARKET", "triggerPrice": trigger, "closePosition": "true",
+            "workingType": "MARK_PRICE", "clientAlgoId": client_id}, signed=True)
+
+    def cancel_stop(self, algo_id: int):
+        return self._request("DELETE", "/fapi/v1/algoOrder", {"algoId": algo_id}, signed=True)
+
+    def account(self) -> dict:
+        return self._request("GET", "/fapi/v3/account", signed=True)
+
+    def hedge_mode(self) -> bool:
+        data = self._request("GET", "/fapi/v1/positionSide/dual", signed=True)
+        return bool(data["dualSidePosition"])
+
     def balance(self) -> list:
         return self._request("GET", "/fapi/v3/balance", signed=True)
 
@@ -103,7 +179,7 @@ class FuturesClient:
     def market_order(self, symbol: str, side: str, quantity: float,
                      reduce_only: bool = False):
         params = {"symbol": symbol, "side": side, "type": "MARKET",
-                  "quantity": f"{quantity:g}"}
+                  "quantity": f"{Decimal(str(quantity)).normalize():f}"}
         if reduce_only:
             params["reduceOnly"] = "true"
         return self._request("POST", "/fapi/v1/order", params, signed=True)
