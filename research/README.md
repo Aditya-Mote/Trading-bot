@@ -1,0 +1,59 @@
+# Strategy ideas, tested on 7 years of Binance futures
+
+Data: daily candles and funding for every USDT perpetual, including delisted coins,
+January 2020 to November 2026. Stock and commodity perps are excluded. Results start in
+September 2020. Costs are 0.08% per side (fee plus slippage), and funding is included.
+
+    python research/download.py   # several minutes, no API key needed
+    python research/ideas.py
+
+## Worth testing further
+
+| Idea | Rule | Sharpe 2020-23 | Sharpe 2024-26 | Return/yr 2024-26 | Worst drop |
+|---|---|---|---|---|---|
+| Funding carry | Weekly, among the 50 most traded coins, buy the 10 with the lowest funding and short the 10 with the highest | 1.73 | 0.82 | 19% | -24% |
+| Trend on BTC and ETH | Long on a new high, short on a new low, trailing stop, averaged over nine lookbacks | 0.63 | 0.63 | 9% | -24% |
+| Momentum ranking | Weekly, buy the 10 strongest of the top 50 and short the 10 weakest | 0.51 | 0.44 | 11% | -35% |
+| Blend of all three | Run them side by side | 1.53 | 1.10 | 16% | -20% |
+| Holding BTC, for comparison | | 0.70 | 0.34 | 16% | -79% |
+
+Sharpe is return divided by risk; higher is better. Returns are simple yearly averages
+on capital, without extra leverage. With 0.2% cost per side and entries a day late, the
+blend's 2024-26 Sharpe falls to 0.82 and momentum's to 0.23.
+
+## Tested and dropped
+
+These came from exploratory runs that `ideas.py` does not reproduce.
+
+| Idea | Result |
+|---|---|
+| Buy BTC at 22:00 UTC, sell two hours later | At most 0.07% a trade before costs in any year, against about 0.16% of costs |
+| Buy yesterday's losers, short the winners | Sharpe -0.78, and traded far too often |
+| Pairs trading against BTC (8 coins) | Lost 2020-23, small gain since; -0.28 overall |
+| Hold spot and short the perp to collect funding | BTC paid 30.6% in 2021, 5.1% in 2025 and 3.4% in 2026, before costs |
+| Long-only trend on the top 20 coins | Sharpe 0.92 to 2023, 0.15 since |
+| Buy sharp dips in an uptrend (top 20) | Sharpe about 0.5, but it earned under 2% a year at the size tested |
+
+## Limits
+
+- About 50 variants were tried, so the best numbers are partly luck. The lookbacks were
+  averaged rather than picked, but the choice of ideas was made after seeing both periods.
+- The carry Sharpe's 90% range is roughly 0.5 to 1.9.
+- Since 2024 all of the carry profit came from funding. Without it the trades lost money.
+- Funding carry holds about 20 coins at once. A sudden jump in one shorted coin hurts:
+  the worst single day was -5.4%.
+- Fills are assumed at the daily close. Intraday liquidation is not modelled, so this
+  says nothing about high leverage.
+
+## Published evidence
+
+- [Alpha Research, paper 2](https://bryanvine.github.io/alpha-research/paper2.html):
+  funding ranking on 30 Binance perps, out-of-sample Sharpe about 0.4 after costs. The
+  spot-against-perp version no longer pays.
+- [Catching Crypto Trends](https://abarbon.com/papers/catching-crypto-trends): the
+  multi-lookback trend method, Sharpe above 1.5 after fees on the top 20 coins since
+  2015. The long-only version did much worse here after 2023.
+- [Time-series and cross-sectional momentum](https://acfr.aut.ac.nz/__data/assets/pdf_file/0009/918729/Time_Series_and_Cross_Sectional_Momentum_in_the_Cryptocurrency_Market_with_IA.pdf):
+  strong evidence for trend, weak evidence for ranking coins.
+- [Intraday seasonality in Bitcoin](https://quantpedia.com/strategies/intraday-seasonality-in-bitcoin):
+  source of the 22:00 UTC idea; its backtest ends in 2021 and reports no costs.
