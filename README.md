@@ -89,6 +89,7 @@ python -m bot.portfolio --resume  # allow trading again after a stop
 
 **Safety.** Between daily runs the bot checks its positions every minute.
 
+- **Cap per coin:** no altcoin gets more than 5% of the account at a daily run.
 - **Stop on every short:** closes it at 50% above the entry price. Binance holds the stop, so it works with the computer off, and the bot
   also checks it itself. The coin then sits out until the next weekly rebalance.
 - **Daily loss limit:** down 8% since the start of the UTC day (or since the bot first started that day), it closes everything and starts again with the next daily run.

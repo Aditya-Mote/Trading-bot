@@ -10,7 +10,7 @@ from bot import portfolio
 from bot.binance_client import BinanceError, FuturesClient, Position
 from bot.portfolio import Order, PortfolioBot, Rules, parse_rules, plan_orders, round_quantity
 from bot.safety import InstanceLock, State, next_rebalance
-from bot.signals import Market, blend
+from bot.signals import MAX_ALTCOIN, Market, blend, carry, combine
 
 RULE = Rules(Decimal("0.1"), Decimal("0.1"), Decimal("1000"), 5.0)
 DAY = portfolio.DAY_MS
@@ -433,3 +433,35 @@ def test_order_quantity_has_no_trailing_zeros(monkeypatch, quantity, sent):
     monkeypatch.setattr(client, "_request", lambda m, p, params, signed: seen.update(params))
     client.market_order("TRXUSDT", "BUY", quantity)
     assert seen["quantity"] == sent
+
+
+def test_a_rejected_close_does_not_leave_other_shorts_unchecked(setup):
+    fake, bot = setup
+    fake.no_stops = True
+    bot.run_day()
+    first, second = sorted(shorts(fake) - {"BTCUSDT", "ETHUSDT"})[:2]
+    for coin in (first, second):
+        fake.moved[coin] = fake.entry[coin] * 1.6
+    fake.reject = {first}
+    bot.watch()
+    assert first in fake.positions() and second not in fake.positions()
+    assert first in bot.state.shorts and first not in bot.state.blocked
+    fake.reject = set()
+    bot.watch()
+    assert first not in fake.positions()
+
+
+def test_a_coin_with_a_frozen_price_gets_no_weight():
+    fake = FakeBinance(days=300)
+    fake.close.iloc[-60:, 5] = 3.0
+    fake.funding.iloc[:, 5] = 0.01      # would be the first pick for a short
+    weights = carry(Market(fake.close, fake.volume, fake.funding)).iloc[-1]
+    assert weights.iloc[5] == 0
+    assert weights.sum() == pytest.approx(0, abs=1e-9)      # both sides still filled
+    assert weights.abs().sum() > 0.8
+
+
+def test_cap_applies_to_altcoins_only():
+    table = pd.DataFrame({"BTCUSDT": [0.3], "AUSDT": [-0.08], "BUSDT": [0.04]})
+    capped = combine({"one": table, "two": table}).iloc[0]
+    assert capped.to_dict() == {"BTCUSDT": 0.6, "AUSDT": -MAX_ALTCOIN, "BUSDT": MAX_ALTCOIN}
