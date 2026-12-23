@@ -5,6 +5,8 @@
     python -m bot.backtest --days 30 --rsi --kdj     # with entry confirmation
     python -m bot.backtest --days 30 --compare       # all four filter combos
     python -m bot.backtest --days 30 --stop atr --stop-mult 2 --leverage 5
+    python -m bot.backtest --ticks-csv TRXUSDT-1m.csv --html report.html
+    python -m bot.backtest --synthetic --days 30 --html report.html
     python -m bot.backtest --sweep                   # many combos, train/test split
     python -m bot.backtest --sweep --strategies breakout --stops band:1,atr:2,trail:2,trail:3
 
@@ -23,10 +25,13 @@ days they were not picked on. Only trust a combo that holds up in the test.
 import argparse
 import csv
 import itertools
+import math
+import random
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import report
 from .binance_client import BinanceError, FuturesClient
 from .config import LIVE_REST, load_filters
 from .filters import ALLOW_ALL, EntryFilter, FilterSettings
@@ -37,7 +42,7 @@ INTERVAL_MS = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000,
                "30m": 1_800_000, "1h": 3_600_000, "2h": 7_200_000,
                "4h": 14_400_000}
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-DEFAULT_MMR = 0.01  # maintenance margin rate used for the liquidation price
+DEFAULT_MMR = report.DEFAULT_MMR  # maintenance margin rate for the liquidation price
 DEFAULT_SWEEP_NOTIONAL = 250.0  # USDT per trade in a sweep, about the bot's TRX size
 STOP_MODES = BREAKOUT_STOP_MODES  # every mode; "trail" is breakout only
 
@@ -92,6 +97,59 @@ def _hlc(row):
         t, c = row
         return t, c, c, c
     return row
+
+
+def load_csv(path):
+    """Read [(open_time_ms, high, low, close)] from a CSV file.
+
+    Accepts Binance kline CSVs such as the data.binance.vision downloads, the
+    data/ cache (open_ms,high,low,close) and plain open_ms,close. Header rows
+    are skipped and microsecond timestamps are converted to milliseconds.
+    """
+    rows = []
+    with open(path, newline="") as f:
+        for r in csv.reader(f):
+            if not r or not r[0].strip().lstrip("-").isdigit():
+                continue
+            t = int(r[0])
+            if t > 10**14:
+                t //= 1000
+            if len(r) >= 5:    # Binance kline: time, open, high, low, close, ...
+                prices = r[2:5]
+            elif len(r) == 4:  # data/ cache: time, high, low, close
+                prices = r[1:4]
+            elif len(r) == 2:  # time, close
+                prices = [r[1]] * 3
+            else:
+                raise ValueError(f"{path}: can't read a row with {len(r)} columns")
+            rows.append((t, *map(float, prices)))
+    rows.sort()
+    return rows
+
+
+def resample(ticks, band_ms):
+    """Build band_ms candles (open_ms, high, low, close) from smaller ones."""
+    out = {}
+    for row in ticks:
+        t, h, l, c = _hlc(row)
+        b = t - t % band_ms
+        if b in out:
+            h, l = max(h, out[b][0]), min(l, out[b][1])
+        out[b] = (h, l, c)
+    return [(b, *v) for b, v in sorted(out.items())]
+
+
+def synthetic_ticks(days, seed=1, start_price=0.1, tick_ms=60_000):
+    """A random, mean-reverting 1m price path for testing without Binance."""
+    rnd = random.Random(seed)
+    n = days * 86_400_000 // tick_ms
+    t0 = 1_700_000_000_000 // tick_ms * tick_ms
+    x, out = 0.0, []
+    for i in range(n):
+        x += -0.002 * x + rnd.gauss(0, 0.0012)
+        wave = 0.02 * math.sin(i / 300) + 0.01 * math.sin(i / 47)
+        out.append((t0 + i * tick_ms, round(start_price * math.exp(x + wave), 7)))
+    return out
 
 
 def prepare(ticks, band_rows, band_ms, length=20, k=2.0,
@@ -443,13 +501,24 @@ def main():
     p.add_argument("--stop-mult", type=float, default=1.0,
                    help="band: scale of the original stop; atr: ATRs; pct: percent")
     p.add_argument("--atr-period", type=int, default=14)
-    p.add_argument("--trades-csv", help="write every trade to this CSV (the last run with --compare)")
     p.add_argument("--rsi", action=argparse.BooleanOptionalAction,
                    help="confirm entries with RSI (default: RSI_FILTER in .env)")
     p.add_argument("--kdj", action=argparse.BooleanOptionalAction,
                    help="confirm entries with KDJ (default: KDJ_FILTER in .env)")
     p.add_argument("--compare", action="store_true",
                    help="run no filter, RSI, KDJ and RSI+KDJ side by side")
+    src = p.add_argument_group("data source (default: download from Binance)")
+    src.add_argument("--ticks-csv", help="read tick candles from this CSV instead of Binance")
+    src.add_argument("--bands-csv", help="band candles CSV (default: built from the ticks)")
+    src.add_argument("--synthetic", action="store_true",
+                     help="use a random price path (no network), for trying the reports")
+    src.add_argument("--seed", type=int, default=1, help="seed for --synthetic")
+    out = p.add_argument_group("outputs (the last run with --compare)")
+    out.add_argument("--trades-csv", help="write every trade to this CSV")
+    out.add_argument("--equity-csv", help="write the equity curve to this CSV")
+    out.add_argument("--html", help="write an HTML report with the equity curve")
+    out.add_argument("--leverages-table", default=",".join(map(str, report.DEFAULT_LEVERAGES)),
+                     help="comma-separated leverages for the report's leverage table")
     g = p.add_argument_group("sweep")
     g.add_argument("--sweep", action="store_true",
                    help="run every combination below with a train/test split")
@@ -476,28 +545,44 @@ def main():
         raise SystemExit("--train-frac must be between 0 and 1")
     # Thresholds and periods come from .env / environment (see .env.example).
     base = load_filters()
-    client = FuturesClient(LIVE_REST)
     if a.sweep:
-        sweep(a, base, client)
+        if a.synthetic or a.ticks_csv or a.html or a.trades_csv or a.equity_csv:
+            raise SystemExit("--sweep downloads its own data and writes --sweep-csv; "
+                             "it can't be combined with the data source or output options")
+        sweep(a, base, FuturesClient(LIVE_REST))
         return
+    if a.strategy == "bounce" and a.stop == "trail":
+        raise SystemExit("--stop trail only works with --strategy breakout")
+    if a.bands_csv and not a.ticks_csv:
+        raise SystemExit("--bands-csv needs --ticks-csv")
 
     chosen = replace(base,
                      use_rsi=base.use_rsi if a.rsi is None else a.rsi,
                      use_kdj=base.use_kdj if a.kdj is None else a.kdj)
     band_ms = INTERVAL_MS[a.band_interval]
-    end = int(time.time() * 1000) // 60_000 * 60_000
-    start = end - a.days * 86_400_000
-    start -= start % band_ms  # begin on a band candle, so its high/low are complete
-    print(f"Downloading {a.days} days of {a.symbol} candles...")
-    # Extra warm-up candles so RSI/KDJ/ATR have settled before the first tick.
-    warmup = max(a.band_length, base.history, 10 * a.atr_period) + 1
-    bands = download(client, a.symbol, a.band_interval, start - warmup * band_ms, end)
-    ticks = download(client, a.symbol, a.tick_interval, start, end)
+    if a.synthetic:
+        source = f"synthetic random walk, seed {a.seed}"
+        ticks = synthetic_ticks(a.days, a.seed)
+        bands = resample(ticks, band_ms)
+    elif a.ticks_csv:
+        source = a.ticks_csv
+        ticks = load_csv(a.ticks_csv)
+        bands = load_csv(a.bands_csv) if a.bands_csv else resample(ticks, band_ms)
+    else:
+        source = f"Binance {a.symbol} {a.tick_interval}/{a.band_interval}"
+        client = FuturesClient(LIVE_REST)
+        end = int(time.time() * 1000) // 60_000 * 60_000
+        start = end - a.days * 86_400_000
+        start -= start % band_ms  # begin on a band candle, so its high/low are complete
+        print(f"Downloading {a.days} days of {a.symbol} candles...")
+        # Extra warm-up candles so RSI/KDJ/ATR have settled before the first tick.
+        warmup = max(a.band_length, base.history, 10 * a.atr_period) + 1
+        bands = download(client, a.symbol, a.band_interval, start - warmup * band_ms, end)
+        ticks = download(client, a.symbol, a.tick_interval, start, end)
     runs = ([replace(base, use_rsi=r, use_kdj=k)
              for r, k in ((False, False), (True, False), (False, True), (True, True))]
             if a.compare else [chosen])
-    if a.strategy == "bounce" and a.stop == "trail":
-        raise SystemExit("--stop trail only works with --strategy breakout")
+    print(f"Data: {source}")
     print(f"Strategy: {a.strategy}  stop: {a.stop} x{a.stop_mult:g}  "
           f"leverage: {a.leverage}x")
     trades = []
@@ -506,16 +591,38 @@ def main():
         trades, strat = replay(prep, a.quantity, a.notional, a.fee, a.stop,
                                a.stop_mult, a.leverage, a.mmr, a.strategy)
         print(f"\n== Entry filters: {f.describe()} ==")
-        print(summary(trades, a.leverage))
+        if a.compare:
+            print(summary(trades, a.leverage))
         if f.enabled:
             print(f"Bounces skipped by filter: {strat.skipped_long} long, "
                   f"{strat.skipped_short} short")
+
+    # The full report covers the last run. Each leverage gets its own replay, so
+    # its liquidations come from candle highs and lows and free up later trades.
+    trades = report.enrich(trades, ticks)
+    m = report.metrics(trades, a.leverage)
+    leverages = sorted({int(x) for x in _csv_list(a.leverages_table)} | {a.leverage})
+    lev_rows = [report.leverage_row(
+        replay(prep, a.quantity, a.notional, a.fee, a.stop, a.stop_mult, lev,
+               a.mmr, a.strategy)[0], lev, a.mmr) for lev in leverages] if trades else []
+    if not a.compare:
+        print(report.format_text(m, lev_rows))
+
     if a.trades_csv and trades:
-        with open(a.trades_csv, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(trades[0]))
-            w.writeheader()
-            w.writerows(trades)
+        report.write_trades_csv(a.trades_csv, trades)
         print(f"Wrote {a.trades_csv}")
+    curve = report.equity_curve(trades, ticks[0][0]) if trades else []
+    if a.equity_csv and trades:
+        report.write_equity_csv(a.equity_csv, curve)
+        print(f"Wrote {a.equity_csv}")
+    if a.html:
+        title = f"Backtest: {a.symbol}" + (" (synthetic data)" if a.synthetic else "")
+        size = f"{a.notional:g} USDT per trade" if a.notional else f"Qty {a.quantity:g}"
+        note = (f"Data: {source}. Strategy {a.strategy}, stop {a.stop} x{a.stop_mult:g}, "
+                f"entry filters {runs[-1].describe()}. {size}, fee {a.fee:.3%} per side, "
+                f"bands {a.band_interval}, ticks {a.tick_interval}. Funding is not included.")
+        report.write_html(a.html, title, m, curve, lev_rows, trades, note)
+        print(f"Wrote {a.html}")
 
 
 if __name__ == "__main__":
