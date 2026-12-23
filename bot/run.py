@@ -13,7 +13,10 @@ import websocket
 
 from .binance_client import BinanceError, FuturesClient
 from .config import load_config
-from .strategy import BandBounceStrategy, bollinger
+from .filters import ALLOW_ALL, EntryFilter
+from .indicators import atr
+from .breakout import make_strategy, needs_atr
+from .strategy import bollinger
 
 log = logging.getLogger("bot")
 
@@ -35,20 +38,55 @@ class Bot:
     def __init__(self, cfg, client: FuturesClient):
         self.cfg = cfg
         self.client = client
-        self.strategy = BandBounceStrategy()
+        self.strategy = make_strategy(cfg.strategy, cfg.stop_mode, cfg.stop_mult)
+        self.last_atr = None
+
+    def market(self, last_price: float | None = None, tick_open_ms: int | None = None):
+        """Bands and entry-filter verdict from the band-interval candles.
+
+        The current band candle is the one that holds the tick (opened at or
+        before tick_open_ms), the same one the backtest uses. Right after a
+        30m boundary Binance already lists the next candle; it is dropped so the
+        just-finished candle is still treated as current. last_price replaces
+        the current candle's close."""
+        f = self.cfg.filters
+        use_atr = needs_atr(self.cfg.stop_mode)
+        limit = max(self.cfg.band_length, f.history + 1 if f.enabled else 0,
+                    10 * self.cfg.atr_period + 1 if use_atr else 0) + 1
+        limit = min(limit, 1500)
+        rows = self.client.candles(self.cfg.symbol, self.cfg.band_interval, limit)
+        if tick_open_ms is not None:
+            rows = [r for r in rows if r[0] <= tick_open_ms]
+        _, h, l, c = rows[-1]
+        if last_price is not None:
+            h, l, c = max(h, last_price), min(l, last_price), last_price
+        closes = [r[3] for r in rows[-self.cfg.band_length:-1]] + [c]
+        lb, mid, ub = bollinger(closes, self.cfg.band_k)
+        verdict = ALLOW_ALL
+        if f.enabled:
+            closed = [r[1:] for r in rows[:-1]]
+            verdict = EntryFilter.from_history(f, closed).check(h, l, c)
+        if use_atr:  # ATR of closed candles, as in the backtest
+            closed = rows[:-1]
+            self.last_atr = atr([r[1] for r in closed], [r[2] for r in closed],
+                                [r[3] for r in closed], self.cfg.atr_period)
+        return lb, mid, ub, verdict
 
     def bands(self, last_price: float | None = None):
-        closes = self.client.closes(self.cfg.symbol, self.cfg.band_interval,
-                                    self.cfg.band_length)
-        if last_price is not None:
-            closes[-1] = last_price  # the newest band candle is still open
-        return bollinger(closes, self.cfg.band_k)
+        return self.market(last_price)[:3]
 
-    def on_tick(self, cp: float):
-        lb, mid, ub = self.bands(cp)
-        orders = self.strategy.step(cp, ub, lb)
-        log.info("price=%.6f lower=%.6f mid=%.6f upper=%.6f pos=%s",
-                 cp, lb, mid, ub, self.strategy.position)
+    def on_tick(self, cp: float, tick_open_ms: int | None = None):
+        lb, mid, ub, v = self.market(cp, tick_open_ms)
+        st = self.strategy
+        skips = st.skipped_long + st.skipped_short
+        al, ash = v.allow_long, v.allow_short
+        if needs_atr(st.stop_mode) and self.last_atr is None:
+            al = ash = False  # can't place an ATR stop without an ATR
+        orders = st.step(cp, ub, lb, al, ash, self.last_atr)
+        if st.skipped_long + st.skipped_short > skips:
+            log.info("Bounce skipped: entry filter did not confirm (%s)", v.text())
+        log.info("price=%.6f lower=%.6f mid=%.6f upper=%.6f pos=%s %s",
+                 cp, lb, mid, ub, self.strategy.position, v.text())
         for order in orders:
             log.info("ORDER %s %s %g (%s)", order.side, self.cfg.symbol,
                      self.cfg.quantity, order.reason)
@@ -71,7 +109,7 @@ class Bot:
         if not k.get("x"):  # only act when the candle has closed
             return
         try:
-            self.on_tick(float(k["c"]))
+            self.on_tick(float(k["c"]), int(k["t"]))
         except (BinanceError, RuntimeError) as e:
             log.error("%s", e)
             log.error("Stopping the bot.")
@@ -129,6 +167,10 @@ def main():
     cfg = load_config()
     log.info("Mode: %s  symbol=%s qty=%g leverage=%dx",
              "LIVE" if cfg.live else "DEMO", cfg.symbol, cfg.quantity, cfg.leverage)
+    log.info("Entry filters: %s", cfg.filters.describe())
+    log.info("Strategy: %s  stop: %s x%g%s", cfg.strategy, cfg.stop_mode,
+             cfg.stop_mult,
+             f" (ATR {cfg.atr_period})" if needs_atr(cfg.stop_mode) else "")
     client = FuturesClient(cfg.rest_url, cfg.api_key, cfg.api_secret)
     client.sync_time()
 
@@ -144,9 +186,9 @@ def main():
                  f"{max_lev}x for {cfg.symbol}. Lower it in .env.")
 
     bot = Bot(cfg, client)
-    lb, mid, ub = bot.bands()
-    log.info("Bands on %s: lower=%.6f mid=%.6f upper=%.6f",
-             cfg.band_interval, lb, mid, ub)
+    lb, mid, ub, v = bot.market()
+    log.info("Bands on %s: lower=%.6f mid=%.6f upper=%.6f %s",
+             cfg.band_interval, lb, mid, ub, v.text())
     if args.check:
         log.info("Check finished. Keys work; no orders placed.")
         return
