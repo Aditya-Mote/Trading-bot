@@ -1,4 +1,4 @@
-"""The spike-fade rule, shared by the demo bot and the backtest."""
+"""The spike-fade rule. Fixed before the 2026 data was opened; do not tune it on 2026."""
 
 from dataclasses import dataclass
 

@@ -23,20 +23,48 @@ def when(bars):
     return pd.to_datetime(np.asarray(bars, dtype=np.int64) * BAR_MS, unit="ms")
 
 
+def coins(symbol, end=None):
+    """The histories of one symbol, split where trading stopped and began again.
+
+    Binance reuses symbols: a delisted coin can come back months later as a new contract
+    at 1,500 times the price. A trade open at the stop is closed at the last price, as
+    Binance does. `end` cuts the history, so code exploring early data cannot see the
+    held-back period."""
+    raw = np.load(DATA / f"{symbol}.npz")
+    time, bars, funding = raw["time"], raw["bars"], (raw["funding_time"], raw["funding"])
+    if symbol in METALS_AND_STABLES | INDEXES or trades_like_a_stock(time, bars[:, 4]):
+        return
+    traded = bars[:, 4] > 0
+    if end:
+        traded &= time < end
+    time, bars = time[traded], bars[traded]
+    if not len(time):
+        return
+    pause = np.diff(time)
+    jump = np.abs(np.log(bars[1:, 0] / bars[:-1, 3]))
+    restarts = np.flatnonzero((pause > 3 * DAY) | ((pause > HOUR) & (jump > 0.2))) + 1
+    for part in np.split(np.arange(len(time)), restarts):
+        coin = Coin(symbol, time[part], bars[part], *funding)
+        if coin.size >= 15 * DAY:
+            yield coin
+
+
+def trades_like_a_stock(time, volume):
+    """Stock and commodity perps, listed since 2025, trade far less at weekends."""
+    if time[0] < bar("2025-01-01") or len(time) < 21 * DAY:
+        return False
+    daily = pd.Series(volume).groupby(time // DAY).sum()
+    weekend = pd.to_datetime(daily.index * DAY * BAR_MS, unit="ms").dayofweek >= 5
+    return daily[weekend].median() < 0.45 * daily[~weekend].median()
+
+
 class Coin:
     """One coin's candles on a gapless five-minute grid.
 
-    Bars missing from the source have zero volume and repeat the last close. `end` cuts
-    the history, so code exploring early data cannot see the held-back period."""
+    Bars missing from the source have zero volume and repeat the last close."""
 
-    def __init__(self, symbol, end=None):
-        raw = np.load(DATA / f"{symbol}.npz")
-        time, bars = raw["time"], raw["bars"]
-        keep = time < end if end else slice(None)
-        time, bars = time[keep], bars[keep]
-        self.symbol, self.size = symbol, 0
-        if not len(time):
-            return
+    def __init__(self, symbol, time, bars, funding_time, funding):
+        self.symbol = symbol
         self.start, self.size = int(time[0]), int(time[-1] - time[0] + 1)
         grid = np.zeros((self.size, bars.shape[1]), np.float32)
         real = np.zeros(self.size, bool)
@@ -51,20 +79,9 @@ class Coin:
         self.volume, self.trades, self.taker_buy = (grid[:, i].astype(np.float64)
                                                     for i in (4, 5, 6))
         self.funding = np.zeros(self.size)
-        when_paid = raw["funding_time"] - self.start
+        when_paid = funding_time - self.start
         inside = (when_paid >= 0) & (when_paid < self.size)
-        np.add.at(self.funding, when_paid[inside], raw["funding"][inside])
-
-    @property
-    def is_crypto(self):
-        """Stock and commodity perps trade far less at weekends."""
-        if self.symbol in METALS_AND_STABLES | INDEXES:
-            return False
-        if self.start < bar("2025-01-01") or self.size < 21 * DAY:
-            return True
-        daily = pd.Series(self.volume).groupby((self.start + np.arange(self.size)) // DAY).sum()
-        weekend = pd.to_datetime(daily.index * DAY * BAR_MS, unit="ms").dayofweek >= 5
-        return daily[weekend].median() >= 0.45 * daily[~weekend].median()
+        np.add.at(self.funding, when_paid[inside], funding[inside])
 
 
 def symbols():
@@ -72,10 +89,10 @@ def symbols():
 
 
 def for_each_coin(function, processes=4):
-    """Run function(symbol) for every coin and join the tables it returns."""
+    """Run function(symbol) for every symbol and join the tables it returns."""
     with mp.Pool(processes) as pool:
-        parts = [p for p in pool.imap_unordered(function, symbols(), chunksize=4)
-                 if p is not None and len(p)]
+        parts = [table for tables in pool.imap_unordered(function, symbols(), chunksize=4)
+                 for table in tables if len(table)]
     return pd.concat(parts, ignore_index=True)
 
 

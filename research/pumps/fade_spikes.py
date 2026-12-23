@@ -3,21 +3,18 @@
     python research/pumps/fade_spikes.py --until 2026-01-01    # what the rule was chosen on
     python research/pumps/fade_spikes.py --since 2026-01-01    # held-back data
 
-The numbers in RULE are the whole strategy. bot/spikes.py trades the same rule.
+The numbers in spike_rule.py are the whole strategy.
 """
 import argparse
 import functools
-import sys
-import pathlib
 import warnings
 
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
-from bot.spike_rule import RULE  # noqa: E402
-from common import (DAY, SHORT, Coin, bar, for_each_coin, lag, past_max,  # noqa: E402
-                    past_min, past_sum, slippage, spaced, trade, when)
+from common import (DAY, SHORT, bar, coins, for_each_coin, lag, past_max, past_min, past_sum,
+                    slippage, spaced, trade, when)
+from spike_rule import RULE
 
 COSTS = {"measured": 0.05, "harsh": 0.15}   # slippage as a share of candle size
 
@@ -37,24 +34,24 @@ def signals(coin):
     return first[(quiet & old)[first]]
 
 
-def trades_for(symbol, since, until):
-    coin = Coin(symbol, until)
-    if coin.size < 15 * DAY or not coin.is_crypto:
-        return None
+def tables_for(symbol, since, until):
+    return [trades_in(coin, since) for coin in coins(symbol, until)]
+
+
+def trades_in(coin, since):
     usual = lag(past_sum(coin.volume, 7 * DAY), DAY) / 7
     costs = {name: slippage(coin, share) for name, share in COSTS.items()}
     rows = []
     for i in signals(coin):
         if coin.start + i < since or i + 2 >= coin.size:
             continue
-        row = dict(symbol=symbol, bar=coin.start + i, usual_volume=usual[i])
+        row = dict(symbol=coin.symbol, bar=coin.start + i, usual_volume=usual[i])
         for name, slip in costs.items():
             net, exit_bar, worst, funding = trade(
                 coin.open, coin.high, coin.low, coin.close, coin.funding, slip, i, SHORT,
                 RULE.stop, 0.0, 0.0, RULE.hold_bars)
             row[name] = net
-        rows.append(row | dict(exit=coin.start + exit_bar, worst=worst, funding=funding,
-                               cut_short=exit_bar == coin.size - 1))
+        rows.append(row | dict(exit=coin.start + exit_bar, worst=worst, funding=funding))
     return pd.DataFrame(rows)
 
 
@@ -104,7 +101,7 @@ def main():
     parser.add_argument("--save")
     args = parser.parse_args()
     warnings.filterwarnings("ignore", category=RuntimeWarning)
-    trades = for_each_coin(functools.partial(trades_for, since=bar(args.since),
+    trades = for_each_coin(functools.partial(tables_for, since=bar(args.since),
                                              until=bar(args.until)))
     if args.save:
         trades.to_pickle(args.save)
