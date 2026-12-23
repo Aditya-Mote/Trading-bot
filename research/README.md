@@ -12,15 +12,15 @@ September 2020. Costs are 0.08% per side (fee plus slippage), and funding is inc
 
 | Idea | Rule | Sharpe 2020-23 | Sharpe 2024-26 | Return/yr 2024-26 | Worst drop |
 |---|---|---|---|---|---|
-| Funding carry | Weekly, among the 50 most traded coins, buy the 10 with the lowest funding and short the 10 with the highest | 1.85 | 0.88 | 20% | -24% |
+| Funding carry | Weekly, among the 50 most traded coins, buy the 10 with the lowest funding and short the 10 with the highest | 1.89 | 0.86 | 20% | -24% |
 | Trend on BTC and ETH | Long on a new high, short on a new low, trailing stop, averaged over nine lookbacks | 0.63 | 0.63 | 9% | -24% |
-| Momentum ranking | Weekly, buy the 10 strongest of the top 50 and short the 10 weakest | 0.41 | 0.43 | 10% | -40% |
-| Blend of all three | Run them side by side | 1.54 | 1.13 | 17% | -20% |
+| Momentum ranking | Weekly, buy the 10 strongest of the top 50 and short the 10 weakest | 0.43 | 0.44 | 11% | -40% |
+| Blend of all three | Run them side by side, with no altcoin above 5% of the account | 1.54 | 1.10 | 16% | -20% |
 | Holding BTC, for comparison | | 0.70 | 0.34 | 16% | -79% |
 
 Sharpe is return divided by risk; higher is better. Returns are simple yearly averages
 on capital, without extra leverage. With 0.2% cost per side and entries a day late, the
-blend's 2024-26 Sharpe falls to 0.85 and momentum's to 0.22.
+blend's 2024-26 Sharpe falls to 0.82 and momentum's to 0.22.
 
 The blend is built as a demo bot: see `bot/portfolio.py` and the main README. The bot and
 this backtest share the same signal code, `bot/signals.py`. The first version of these
@@ -43,7 +43,8 @@ These came from exploratory runs that `ideas.py` does not reproduce.
 ## Do stops help?
 
 Blend, with stops checked against each day's high and low, 1% extra slippage on every stop, and the
-coin left out until the next weekly rebalance. This was also an exploratory run.
+coin left out until the next weekly rebalance. This was also an exploratory run, made before the 5% cap per
+altcoin was added.
 
 | Stop | Sharpe 2020-23 | Sharpe 2024-26 | Return/yr 2024-26 | Worst drop |
 |---|---|---|---|---|
@@ -103,6 +104,7 @@ makes up 54% of the risk, but it is the only part that does not rank altcoins.
 in December 2022 and left carry 17.5% of the account net long for two weeks. Many coins also share exactly the
 same default funding rate, and such ties can leave only one or two coins to short: BIGTIME reached 11% of the account in
 January 2024. Leaving out frozen coins and capping each altcoin at 5% changes the results very little.
+Both are now in the bot. The stress results on this page were measured before that.
 
 **Coins that stopped trading.** Binance's files repeat the last price after a coin stops, and sometimes reuse its symbol
 for a new contract. No held coin booked a fake jump from this, but the ranking kept some dead coins. Removing those days

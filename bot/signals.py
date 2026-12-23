@@ -16,6 +16,12 @@ TARGET_VOL = 0.25
 REBALANCE_WEEKDAY = 0    # Monday's close, so orders go in just after 00:00 UTC Tuesday
 # Fixed shares chosen to give the three parts roughly similar risk.
 TREND_SHARE, CARRY_SHARE, MOMENTUM_SHARE = 0.7, 0.35, 0.25
+# The most of the account one altcoin may take, long or short. Many coins can share the
+# same funding rate, and the tie can leave one or two coins holding a whole side.
+MAX_ALTCOIN = 0.05
+# Below this yearly volatility a price is frozen, not calm. Dividing by it would hand
+# the coin a whole side. It isn't 0 because rolling sums leave a tiny rounding error.
+MIN_VOL = 0.01
 
 
 class Market:
@@ -64,9 +70,10 @@ def trend(market):
 
 def long_short(market, score, universe, weekday=REBALANCE_WEEKDAY, share=0.2):
     """Once a week, buy the top 20% by score and short the bottom 20%, equal money a side."""
-    percentile = score.where(universe & market.vol.notna()).rank(axis=1, pct=True)
-    longs = (percentile > 1 - share) / market.vol
-    shorts = (percentile <= share) / market.vol
+    vol = market.vol.where(market.vol > MIN_VOL)
+    percentile = score.where(universe & vol.notna()).rank(axis=1, pct=True)
+    longs = (percentile > 1 - share) / vol
+    shorts = (percentile <= share) / vol
     weights = (longs.div(longs.sum(axis=1), axis=0)
                - shorts.div(shorts.sum(axis=1), axis=0)) / 2
     # A coin with no volatility reading gets no position. Left empty, the fill below
@@ -100,5 +107,13 @@ def sleeves(market):
     }
 
 
+def combine(parts):
+    """Add the strategies' weight tables, then cap each altcoin."""
+    total = sum(parts.values())
+    altcoins = total.columns.difference(MAJORS)
+    total[altcoins] = total[altcoins].clip(-MAX_ALTCOIN, MAX_ALTCOIN)
+    return total
+
+
 def blend(market):
-    return sum(sleeves(market).values())
+    return combine(sleeves(market))

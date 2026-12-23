@@ -31,7 +31,7 @@ from .binance_client import BinanceError, FuturesClient, Position
 from .config import LIVE_REST, load_config
 from .safety import (MAX_DAILY_LOSS, MAX_DROP, SHORT_STOP, InstanceLock, State,
                      next_rebalance)
-from .signals import MAJORS, REBALANCE_WEEKDAY, Market, sleeves
+from .signals import MAJORS, REBALANCE_WEEKDAY, Market, combine, sleeves
 
 log = logging.getLogger("portfolio")
 
@@ -251,11 +251,12 @@ class PortfolioBot:
         symbols = [s for s in real if s in rules and is_candidate(s)]
         log.info("Reading daily history for %d coins", len(symbols))
         market = load_market(self.data, symbols, self.data.server_time())
-        parts = {name: table.iloc[-1] for name, table in sleeves(market).items()}
-        for name, part in parts.items():
+        parts = sleeves(market)
+        for name, table in parts.items():
+            part = table.iloc[-1]
             log.info("%-8s long %4.0f%%  short %4.0f%% of capital", name,
                      100 * part.clip(lower=0).sum(), -100 * part.clip(upper=0).sum())
-        total = sum(parts.values())
+        total = combine(parts).iloc[-1]
         weights = total[total.abs() > 1e-9].to_dict()
 
         # A coin that hit its stop sits out until the next weekly rebalance.
@@ -382,8 +383,13 @@ class PortfolioBot:
             elif p.mark >= p.entry * (1 + SHORT_STOP):
                 log.warning("%s rose %.0f%% above its short entry; closing it", symbol,
                             100 * (p.mark / p.entry - 1))
-                self.trade.market_order(symbol, "BUY", Decimal(str(abs(p.quantity))),
-                                        reduce_only=True)
+                try:
+                    self.trade.market_order(symbol, "BUY", Decimal(str(abs(p.quantity))),
+                                            reduce_only=True)
+                except (BinanceError, requests.RequestException) as e:
+                    # Still in state.shorts, so the next check tries again.
+                    log.warning("Could not close the short on %s: %s", symbol, e)
+                    continue
                 self.block(symbol)
 
     # ----- loss limits and the emergency stop -----
