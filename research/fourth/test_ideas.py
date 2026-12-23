@@ -1,9 +1,10 @@
-"""Test eight ideas for a fourth strategy against the bars set in PLAN.md.
+"""Test twelve ideas for a fourth strategy against the bars set in PLAN.md and PLAN_2.md.
 
     python research/download.py
-    python research/fourth/download_positions.py
-    python research/fourth/test_ideas.py design            # 2020-2024
-    python research/fourth/test_ideas.py heldback 1 3      # 2025 on, only for ideas that passed
+    python research/fourth/download_positions.py --until 2025-01-01
+    python research/fourth/test_ideas.py
+
+Data from 2025 on is cut off when loading. No idea passed, so it was never tested.
 """
 import pathlib
 import sys
@@ -15,8 +16,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from download import DATA  # noqa: E402
 from ideas import COST, PANEL, load_market, run, sharpe  # noqa: E402
 from stress import alpha  # noqa: E402
-from bot.signals import (MAJORS, REBALANCE_WEEKDAY, TARGET_VOL, Market,  # noqa: E402
-                         long_short, sleeves)
+from bot.signals import (MAJORS, REBALANCE_WEEKDAY, TARGET_VOL, TREND_DAYS,  # noqa: E402
+                         Market, donchian, long_short, sleeves)
 
 SPLIT = "2025-01-01"
 HARSH = {"cost": 0.002, "delay": 1}
@@ -27,12 +28,12 @@ SUNDAY = 6
 class Data:
     """Prices without the days after a coin stopped trading, cut at `until`."""
 
-    def __init__(self, until=None):
+    def __init__(self, until):
         raw = load_market()
         volume = pd.read_pickle(PANEL)["volume"][raw.close.columns]
         traded = (volume > 0) & raw.close.notna()
         resumed = traded & ~traded.shift(1, fill_value=False) & (traded.cumsum() > 1)
-        resumed.loc["2022-03-01"] = False   # the archive lacks 26-28 February 2022
+        resumed.loc["2022-03-01"] = False   # 26-28 February is missing for 48 coins
         contract = resumed.cumsum()
 
         def split(frame):
@@ -43,7 +44,7 @@ class Data:
                     parts[f"{c}#{k}" if k else c] = frame[c].where(
                         traded[c] & (contract[c] == k))
             table = pd.DataFrame(parts)
-            return table[table.index < until] if until else table
+            return table[table.index < until]
 
         self.volume = split(volume)
         self.market = Market(split(raw.close), self.volume, split(raw.funding))
@@ -145,6 +146,62 @@ def mood(d, days=7, window=365):
     return weekly(size.mul(signal, axis=0).reindex(columns=m.close.columns), m)
 
 
+SLOW = [days for days in TREND_DAYS if days >= 50]
+
+
+def trend_signal(prices, lookbacks=TREND_DAYS):
+    return sum(donchian(prices, days) for days in lookbacks) / len(lookbacks)
+
+
+def top_altcoins(d, n):
+    member = d.market.top(n).copy()
+    member[MAJORS] = False
+    return member
+
+
+def altcoin_trend(d, n=20, lookbacks=TREND_DAYS):
+    m = d.market
+    size = (TARGET_VOL / m.vol).clip(upper=2) / n
+    return (trend_signal(m.close, lookbacks) * size).where(top_altcoins(d, n), 0).fillna(0)
+
+
+def season(d, n=50, against=MAJORS):
+    m = d.market
+    alts = top_altcoins(d, n)
+    basket = alts.div(alts.sum(axis=1), axis=0).fillna(0)
+    lead = (basket.shift(1) * m.returns).sum(axis=1) - m.returns[against].mean(axis=1).fillna(0)
+    signal = trend_signal((1 + lead).cumprod().to_frame("ratio"))["ratio"]
+    weights = basket * 0.5
+    weights[against] = -0.5 / len(against)
+    return weights.mul(signal.where(alts.any(axis=1), 0), axis=0)
+
+
+def trend_against_btc(d, n=20, lookbacks=TREND_DAYS):
+    m = d.market
+    ratio = m.close.div(m.close["BTCUSDT"], axis=0)
+    vol = ratio.pct_change(fill_method=None).rolling(30).std() * 365 ** 0.5
+    size = (TARGET_VOL / vol).clip(upper=2) / n
+    weights = (trend_signal(ratio, lookbacks) * size).where(top_altcoins(d, n), 0).fillna(0)
+    weights["BTCUSDT"] = -weights.sum(axis=1)
+    return weights
+
+
+def panicked_shorts(d, entry=-0.003, leave=-0.001, n=150):
+    m = d.market
+    turnover = d.volume.rolling(30).mean().where(m.close.notna() & (d.age >= 30))
+    allowed = turnover.rank(axis=1, ascending=False) <= n
+    allowed[MAJORS] = False
+    enter = (allowed & (m.funding <= entry)).to_numpy()
+    stay = (m.close.notna() & (m.funding.rolling(3).mean() <= leave)).to_numpy()
+    held = np.zeros(enter.shape, bool)
+    for i in range(1, len(held)):
+        held[i] = enter[i] | (held[i - 1] & stay[i])
+    held = pd.DataFrame(held, m.close.index, m.close.columns).astype(float)
+    weights = held.mul((0.5 / held.sum(axis=1)).clip(upper=0.05), axis=0).fillna(0)
+    weights["BTCUSDT"] = -weights.sum(axis=1)
+    return weights
+
+
 # number: (name, main rule, neighbours)
 IDEAS = {
     1: ("Fade new listings", new_listings, [
@@ -168,6 +225,18 @@ IDEAS = {
         lambda d: weekend(d, 5), lambda d: weekend(d, 20), lambda d: weekend(d, hold=2)]),
     8: ("Market mood", mood, [
         lambda d: mood(d, 3), lambda d: mood(d, 14), lambda d: mood(d, window=180)]),
+    9: ("Two-sided altcoin trend", altcoin_trend, [
+        lambda d: altcoin_trend(d, 10), lambda d: altcoin_trend(d, 30),
+        lambda d: altcoin_trend(d, lookbacks=SLOW)]),
+    10: ("Altcoin season switch", season, [
+        lambda d: season(d, 20), lambda d: season(d, 100),
+        lambda d: season(d, against=["BTCUSDT"])]),
+    11: ("Trend against BTC", trend_against_btc, [
+        lambda d: trend_against_btc(d, 10), lambda d: trend_against_btc(d, 30),
+        lambda d: trend_against_btc(d, lookbacks=SLOW)]),
+    12: ("Paid by panicked shorts", panicked_shorts, [
+        lambda d: panicked_shorts(d, entry=-0.0015), lambda d: panicked_shorts(d, entry=-0.006),
+        lambda d: panicked_shorts(d, n=50)]),
 }
 
 
@@ -220,40 +289,5 @@ def design():
     print("\nExisting parts, for scale:", {k: round(sharpe(known[k]["2020-09":]), 2) for k in known})
 
 
-def heldback(numbers):
-    d = Data()
-    known = known_returns(d)
-    bot = known[["trend", "carry", "momentum"]].sum(axis=1)
-    for number in numbers:
-        name, rule, _ = IDEAS[number]
-        weights = rule(d)
-        everything = run(d.market, weights)[STARTS.get(number):]
-        plain, harsh = everything[SPLIT:], run(d.market, weights, **HARSH)[SPLIT:]
-        gain, t = added(plain, known)
-        gain_all, t_all = added(everything, known)
-        base = bot[SPLIT:]
-        mixed = base + 0.25 * plain
-        by_year = yearly(plain)
-        checks = {
-            "Sharpe at least 0.5": (sharpe(plain), sharpe(plain) >= 0.5),
-            "Harsh %/yr above 0": (harsh.mean() * 36500, harsh.mean() > 0),
-            "Added t at least 1": (t, t >= 1),
-            "Every year positive": (by_year.min(), (by_year > 0).all()),
-            "Whole-period added t at least 2.7": (t_all, t_all >= 2.7),
-            "Mix Sharpe higher, drop no deeper": (
-                sharpe(mixed) - sharpe(base),
-                sharpe(mixed) > sharpe(base) and drop(mixed) >= drop(base))}
-        print(f"\n{number} {name}: {plain.mean() * 36500:.1f}%/yr, drop {drop(plain):.1f}%, "
-              f"added {gain:.1f}%/yr (whole period {gain_all:.1f}%)")
-        for label, (value, passed) in checks.items():
-            print(f"  {label:36s} {value:7.2f}  {'pass' if passed else 'FAIL'}")
-        print("  by year:", by_year.round(1).to_dict())
-        print(f"  bot alone: Sharpe {sharpe(base):.2f}, drop {drop(base):.1f}%; "
-              f"with it: {sharpe(mixed):.2f}, {drop(mixed):.1f}%")
-
-
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["heldback"]:
-        heldback([int(x) for x in sys.argv[2:]])
-    else:
-        design()
+    design()
