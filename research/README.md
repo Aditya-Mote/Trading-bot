@@ -104,6 +104,11 @@ in December 2022 and left carry 17.5% of the account net long for two weeks. Man
 same default funding rate, and such ties can leave only one or two coins to short: BIGTIME reached 11% of the account in
 January 2024. Leaving out frozen coins and capping each altcoin at 5% changes the results very little.
 
+**Coins that stopped trading.** Binance's files repeat the last price after a coin stops, and sometimes reuse its symbol
+for a new contract. No held coin booked a fake jump from this, but the ranking kept some dead coins. Removing those days
+raises the Sharpe since 2024 from 1.29 to 1.44 for all three, and from 1.17 to 1.30 without momentum. The tables above keep
+the dead days, so they are slightly low. Momentum still adds only 1.8% a year, with a t-value of 0.83.
+
 ## Limits
 
 - About 50 variants were tried, so the best numbers are partly luck. The lookbacks were

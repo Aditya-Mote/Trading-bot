@@ -456,6 +456,45 @@ def guards(market, extra):
     show("Effect on the blend, 5,000 USDT account", rows)
 
 
+def dead_days(market, extra):
+    """Binance's files repeat the last price after a coin stops trading, and can reuse
+    its symbol for a new contract later. Blank the dead days, split at each stop, rerun."""
+    volume = pd.read_pickle(PANEL)["volume"][market.close.columns]
+    traded = (volume > 0) & market.close.notna()
+    resumed = traded & ~traded.shift(1, fill_value=False) & (traded.cumsum() > 1)
+    resumed.loc["2022-03-01"] = False    # the archive lacks 26-28 February 2022 for every coin
+    contract = resumed.cumsum()
+    held = sum(sleeves(market).values()).shift(1).fillna(0)
+    jump = market.returns.abs().where(resumed & (held != 0)).max().max()
+    print("Largest price jump booked by a held coin when its symbol restarted:",
+          "none" if np.isnan(jump) else f"{jump:.0%}")
+    print("Coin-days held after a coin had stopped trading:",
+          int(((held != 0) & ~traded)[START:].sum().sum()))
+
+    def split(frame):
+        parts, last = {}, contract.max()
+        for c in frame:
+            for k in contract[c][traded[c]].unique():
+                name = c if k == last[c] else f"{c}#{k}"
+                parts[name] = frame[c].where(traded[c] & (contract[c] == k))
+        return pd.DataFrame(parts)
+
+    clean = Market(split(market.close), split(volume), split(market.funding))
+    names = [c.split("#")[0] for c in clean.close]
+    clean_extra = {"high": split(extra["high"]), "low": split(extra["low"]),
+                   "step": extra["step"].reindex(names).set_axis(clean.close.columns)}
+    rows = {}
+    for label, m, e in (("as published", market, extra), ("dead days removed", clean, clean_extra)):
+        parts = sleeves(m)
+        for mix_name, w in (("all three", sum(parts.values())),
+                            ("without momentum", parts["trend"] + parts["carry"])):
+            rows[f"{mix_name}, {label}"] = summarise(simulate(m, w, e, CAPITAL).ret)
+    show("Bot rules, 5,000 USDT", rows)
+    r = pd.DataFrame({k: run(clean, w) for k, w in sleeves(clean).items()})
+    a, t = alpha(r["momentum"].to_numpy(), r[["trend", "carry"]].to_numpy())
+    print(f"\nMomentum adds {a:.1f}% a year with dead days removed, t-value {t:.2f}")
+
+
 def limits(market, extra):
     """Replay the most violent days in 5-minute steps against the daily loss limit."""
     weights = sum(sleeves(market).values())
@@ -495,7 +534,8 @@ def five_minutes(coin, day):
 
 
 TESTS = {f.__name__: f for f in (costs, realistic, coins, split_carry, bad_times, jumps,
-                                 sizes, neighbours, mix, guards, limits)}
+                                 sizes, neighbours, mix, guards,
+                                 dead_days, limits)}
 
 
 def run_test(name):
