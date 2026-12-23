@@ -4,10 +4,12 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 from bot import portfolio
-from bot.binance_client import BinanceError, FuturesClient
+from bot.binance_client import BinanceError, FuturesClient, Position
 from bot.portfolio import Order, PortfolioBot, Rules, parse_rules, plan_orders, round_quantity
+from bot.safety import InstanceLock, State, next_rebalance
 from bot.signals import Market, blend
 
 RULE = Rules(Decimal("0.1"), Decimal("0.1"), Decimal("1000"), 5.0)
@@ -20,6 +22,7 @@ def symbol_info(symbol, **changes):
             "filters": [
                 {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "9000000"},
                 {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "5000000"},
+                {"filterType": "PRICE_FILTER", "tickSize": "0.001"},
                 {"filterType": "MIN_NOTIONAL", "notional": "5"}]}
     return info | changes
 
@@ -38,6 +41,7 @@ class FakeBinance:
         self.funding = pd.DataFrame(rng.normal(1e-4, 1e-4, (days, coins)), index, names)
         self.now = int(index[-1].timestamp() * 1000) + DAY + 3_600_000
         self.held, self.wallet, self.orders, self.reject = {}, 1000.0, [], set()
+        self.entry, self.stops, self.moved, self.no_stops = {}, {}, {}, False
 
     def server_time(self):
         return self.now
@@ -58,10 +62,27 @@ class FakeBinance:
                 for t, r in rows.items() if t.timestamp() * 1000 >= start_ms]
 
     def mark_prices(self):
-        return self.close.iloc[-1].to_dict()
+        return self.close.iloc[-1].to_dict() | self.moved
 
     def positions(self):
-        return {s: float(q) for s, q in self.held.items() if q}
+        return {s: Position(float(q), self.entry[s], self.mark_prices()[s])
+                for s, q in self.held.items() if q}
+
+    def sync_time(self):
+        pass
+
+    def stop_orders(self):
+        return [{"symbol": s, "algoId": i, "clientAlgoId": c, "triggerPrice": p}
+                for i, (s, c, p) in self.stops.items()]
+
+    def place_close_stop(self, symbol, side, trigger, client_id):
+        if self.no_stops:
+            raise BinanceError("not supported")
+        assert side == "BUY" and symbol not in [s for s, *_ in self.stops.values()]
+        self.stops[max(self.stops, default=0) + 1] = (symbol, client_id, trigger)
+
+    def cancel_stop(self, algo_id):
+        del self.stops[algo_id]
 
     def account(self):
         return {"totalMarginBalance": str(self.wallet)}
@@ -75,16 +96,18 @@ class FakeBinance:
         self.orders.append(symbol)
         signed = quantity if side == "BUY" else -quantity
         held = self.held.get(symbol, Decimal(0))
+        self.entry[symbol] = self.mark_prices()[symbol]
         if reduce_only:
             assert held * signed < 0 and abs(signed) <= abs(held)
         self.held[symbol] = held + signed
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, monkeypatch):
     fake = FakeBinance()
-    bot = PortfolioBot(fake, fake, state_file=tmp_path / "s.json",
-                       history_file=tmp_path / "h.csv", pause_s=0)
+    monkeypatch.setattr(portfolio, "utc_now", lambda: dt.datetime.fromtimestamp(
+        fake.now / 1000, dt.timezone.utc))
+    bot = PortfolioBot(fake, fake, folder=tmp_path, pause_s=0)
     return fake, bot
 
 
@@ -100,8 +123,8 @@ def test_run_reaches_target_then_stays_put(setup):
     weights = bot.targets()
     bot.run_day()
     prices = fake.mark_prices()
-    for symbol, quantity in fake.positions().items():
-        assert quantity * prices[symbol] == pytest.approx(weights[symbol] * 1000, rel=0.01)
+    for symbol, p in fake.positions().items():
+        assert p.quantity * prices[symbol] == pytest.approx(weights[symbol] * 1000, rel=0.01)
     assert len(fake.positions()) > 25
     placed = len(fake.orders)
     bot.run_day()
@@ -120,7 +143,7 @@ def test_flip_closes_then_opens(setup):
     price = fake.mark_prices()["C5USDT"]
     bot.move_to({"C5USDT": 0.1}, 1000)
     bot.move_to({"C5USDT": -0.1}, 1000)
-    assert fake.positions()["C5USDT"] * price == pytest.approx(-100, rel=0.01)
+    assert fake.positions()["C5USDT"].quantity * price == pytest.approx(-100, rel=0.01)
     assert fake.orders == ["C5USDT"] * 3
 
 
@@ -133,9 +156,9 @@ def test_one_rejected_order_does_not_stop_the_rest(setup):
 
 def test_refuses_positions_it_did_not_open(setup):
     fake, bot = setup
-    fake.held["TRXUSDT"] = Decimal(740)
-    with pytest.raises(SystemExit, match="TRXUSDT"):
-        bot.run_day()
+    fake.held["C3USDT"], fake.entry["C3USDT"] = Decimal(740), 1.0
+    with pytest.raises(SystemExit, match="C3USDT"):
+        bot.refuse_foreign_positions()
     assert fake.orders == []
 
 
@@ -151,7 +174,7 @@ def test_capital_setting_caps_position_size(setup):
     bot.capital = 500
     bot.run_day()
     prices = fake.mark_prices()
-    assert sum(abs(q) * prices[s] for s, q in fake.positions().items()) < 500 * 1.5
+    assert sum(abs(p.quantity) * prices[s] for s, p in fake.positions().items()) < 500 * 1.5
 
 
 def test_only_crypto_perpetuals_are_tradable():
@@ -200,3 +223,194 @@ def test_coin_that_loses_its_price_history_is_dropped():
     after = blend(Market(fake.close, fake.volume, fake.funding))
     assert before.loc[mondays[0], held] != 0
     assert (after.loc[mondays[1]:mondays[1] + pd.Timedelta(days=20), held] == 0).all()
+
+
+# ---------- safety ----------
+def shorts(fake):
+    return {s for s, p in fake.positions().items() if p.quantity < 0}
+
+
+def test_leaves_a_position_it_did_not_open_alone(setup):
+    fake, bot = setup
+    fake.held["C3USDT"], fake.entry["C3USDT"] = Decimal(740), 1.0
+    bot.run_day()
+    bot.close_all()
+    assert list(fake.positions()) == ["C3USDT"] and fake.held["C3USDT"] == 740
+
+
+def test_every_short_gets_one_stop_and_no_long_does(setup):
+    fake, bot = setup
+    bot.run_day()
+    assert {s for s, *_ in fake.stops.values()} == shorts(fake) != set()
+    for symbol, _, trigger in fake.stops.values():
+        assert float(trigger) == pytest.approx(1.5 * fake.entry[symbol], abs=0.001)
+    before = dict(fake.stops)
+    bot.place_stops(fake.positions())
+    assert fake.stops == before
+    bot.close_all()
+    assert fake.stops == {}
+
+
+def test_other_stops_on_the_account_are_kept(setup):
+    fake, bot = setup
+    fake.stops[99] = ("ABCUSDT", "made-by-hand", "5")
+    bot.run_day()
+    bot.close_all()
+    assert list(fake.stops) == [99]
+
+
+def test_pumped_short_is_closed_and_sits_out_until_rebalance(setup):
+    fake, bot = setup
+    fake.no_stops = True          # the bot must cope without Binance's stops
+    bot.run_day()
+    coin = sorted(shorts(fake) - {"BTCUSDT", "ETHUSDT"})[0]
+    fake.moved[coin] = fake.entry[coin] * 1.6
+    bot.watch()
+    assert coin not in fake.positions()
+    bot.run_day()
+    assert coin not in fake.positions()
+    until = pd.Timestamp(bot.state.blocked[coin])
+    assert until.dayofweek == 0 and until >= pd.Timestamp("2026-12-18")
+
+
+def test_block_ends_with_the_weekly_rebalance(setup):
+    fake, bot = setup
+    coin = next(iter(bot.targets()))
+    last_day = f"{fake.close.index[-1]:%Y-%m-%d}"
+    bot.state.blocked[coin] = last_day
+    assert coin in bot.targets()
+    bot.state.blocked[coin] = "2026-12-21"
+    assert coin not in bot.targets()
+
+
+def test_stop_that_fired_while_the_bot_was_off_is_noticed(setup, tmp_path):
+    fake, bot = setup
+    bot.run_day()
+    coin = sorted(shorts(fake))[0]
+    fake.held[coin] = Decimal(0)
+    restarted = PortfolioBot(fake, fake, folder=tmp_path, pause_s=0)
+    restarted.refuse_foreign_positions()
+    restarted.run_day()
+    assert coin not in fake.positions() and coin in restarted.state.blocked
+
+
+def test_daily_loss_limit_closes_and_resumes_next_day(setup):
+    fake, bot = setup
+    due = bot.step(portfolio.utc_now())
+    fake.wallet = 915.0
+    bot.step(due)
+    assert fake.positions()           # one bad reading is not enough
+    bot.step(due)
+    assert fake.positions() == {} and fake.stops == {}
+    bot.run_day()
+    assert fake.positions() == {}     # also after a restart on the same day
+    fake.now += DAY
+    fake.close.loc[fake.close.index[-1] + pd.Timedelta(days=1)] = fake.close.iloc[-1]
+    fake.volume.loc[fake.volume.index[-1] + pd.Timedelta(days=1)] = fake.volume.iloc[-1]
+    bot.step(due)
+    assert fake.positions()
+
+
+def test_large_drop_halts_until_resumed(setup):
+    fake, bot = setup
+    due = bot.step(portfolio.utc_now())
+    fake.now += DAY
+    bot.state.day, bot.state.day_equity = "2026-12-19", 710.0
+    fake.wallet = 690.0
+    bot.step(due + dt.timedelta(days=9))
+    with pytest.raises(SystemExit, match="Stopped"):
+        bot.step(due + dt.timedelta(days=9))
+    assert fake.positions() == {} and bot.halted()
+    bot.resume()
+    bot.check_losses(690.0)
+    bot.check_losses(690.0)
+    assert not bot.halted()
+
+
+def test_emergency_stop_during_trading_opens_nothing_more(setup):
+    fake, bot = setup
+    real_order = fake.market_order
+
+    def order_then_halt(*args):
+        real_order(*args)
+        if len(fake.orders) == 5:
+            bot.halt("test")
+
+    fake.market_order = order_then_halt
+    bot.run_day()
+    assert len(fake.positions()) == 5
+    with pytest.raises(SystemExit):
+        bot.step(portfolio.utc_now())
+    assert fake.positions() == {} and fake.stops == {}
+
+
+def test_errors_do_not_end_the_bot_and_the_day_is_retried(setup, monkeypatch):
+    fake, bot = setup
+    working = fake.account
+    fake.account = lambda: (_ for _ in ()).throw(requests.ConnectionError("offline"))
+    due = bot.step(portfolio.utc_now())
+    assert (due - portfolio.utc_now()).total_seconds() == portfolio.RETRY_S
+    assert fake.positions() == {}
+    fake.account = working
+    fake.now += portfolio.RETRY_S * 1000
+    bot.step(due)
+    assert fake.positions()
+
+
+def test_crash_in_the_middle_of_trading_is_repaired_on_restart(setup, tmp_path):
+    fake, bot = setup
+    real_order = fake.market_order
+
+    def crash(*args):
+        real_order(*args)
+        if len(fake.orders) == 7:
+            raise MemoryError
+
+    fake.market_order = crash
+    with pytest.raises(MemoryError):
+        bot.run_day()
+    fake.market_order = real_order
+    restarted = PortfolioBot(fake, fake, folder=tmp_path, pause_s=0)
+    restarted.refuse_foreign_positions()
+    restarted.run_day()
+    assert restarted.plan(restarted.targets(), 1000) == []
+
+
+def test_state_file_from_the_first_version_still_loads(tmp_path):
+    (tmp_path / "s.json").write_text('{"symbols": ["BTCUSDT"]}')
+    assert State.load(tmp_path / "s.json").symbols == ["BTCUSDT"]
+
+
+def test_only_one_copy_can_run(tmp_path):
+    first = InstanceLock(tmp_path / "lock")
+    with pytest.raises(SystemExit, match="already running"):
+        InstanceLock(tmp_path / "lock")
+    first.file.close()
+    InstanceLock(tmp_path / "lock")
+
+
+def test_next_rebalance():
+    assert next_rebalance(dt.date(2026, 12, 21), 0) == "2026-12-21"
+    assert next_rebalance(dt.date(2026, 12, 22), 0) == "2026-12-28"
+
+
+def test_reads_are_retried_and_orders_are_not(monkeypatch):
+    client, calls = FuturesClient("https://example.invalid"), []
+    monkeypatch.setattr("bot.binance_client.time.sleep", lambda s: None)
+
+    def fail(method, url, timeout):
+        calls.append(method)
+        raise requests.ConnectionError
+
+    monkeypatch.setattr(client.session, "request", fail)
+    for method, expected in (("GET", 4), ("POST", 1)):
+        calls.clear()
+        with pytest.raises(requests.ConnectionError):
+            client._request(method, "/x")
+        assert len(calls) == expected
+
+
+def test_check_places_nothing(setup):
+    fake, bot = setup
+    bot.show_plan()
+    assert fake.orders == [] and fake.stops == {} and not bot.state_file.exists()

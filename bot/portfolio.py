@@ -3,20 +3,22 @@
     python -m bot.portfolio --check   # show today's plan, place no orders
     python -m bot.portfolio --once    # trade today's plan, then exit
     python -m bot.portfolio           # keep running, trade daily after 00:00 UTC
-    python -m bot.portfolio --close   # close everything this bot opened
+    python -m bot.portfolio --close   # emergency stop: close everything, stay stopped
+    python -m bot.portfolio --resume  # allow trading again after a stop
 
 Signals come from Binance's real market, because demo prices and funding are not
 realistic. Orders go to the demo account. The plan is worked out again from price
-history on every run, so a missed day or a restart needs no repair.
+history on every run, so a missed day or a restart needs no repair. Between daily
+runs the bot checks its positions every minute (see bot/safety.py for the limits).
 """
 
 import argparse
 import concurrent.futures as cf
 import csv
 import datetime as dt
-import json
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
@@ -25,8 +27,10 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-from .binance_client import BinanceError, FuturesClient
+from .binance_client import BinanceError, FuturesClient, Position
 from .config import LIVE_REST, load_config
+from .safety import (MAX_DAILY_LOSS, MAX_DROP, SHORT_STOP, InstanceLock, State,
+                     next_rebalance)
 from .signals import MAJORS, REBALANCE_WEEKDAY, Market, sleeves
 
 log = logging.getLogger("portfolio")
@@ -34,6 +38,8 @@ log = logging.getLogger("portfolio")
 ROOT = Path(__file__).resolve().parent.parent
 STATE_FILE = ROOT / "portfolio_state.json"
 HISTORY_FILE = ROOT / "portfolio_history.csv"
+HALT_FILE = ROOT / "portfolio_halt.txt"   # while this exists the bot won't trade
+LOCK_FILE = ROOT / "portfolio.lock"
 
 DAY_MS = 86_400_000
 HISTORY_DAYS = 200         # enough for monthly coin selection plus every lookback
@@ -45,6 +51,9 @@ LEVERAGE = 5               # only sets the margin set aside; position size ignor
 DRIFT_BAND = 0.2           # leave a position alone while it is within 20% of target
 START_MINUTE = 5           # minutes after 00:00 UTC, so the daily candles are final
 RETRY_S = 300
+WATCH_S = 60               # how often positions are checked between daily runs
+STOP_CHECK_S = 3600        # how often the stops held by Binance are checked
+STOP_PREFIX = "pfstop-"
 
 
 # ---------- market data ----------
@@ -55,6 +64,7 @@ class Rules:
     min_qty: Decimal
     max_qty: Decimal
     min_notional: float
+    tick: Decimal = Decimal("0.0001")
 
 
 def parse_rules(info: dict) -> dict[str, Rules]:
@@ -71,7 +81,8 @@ def parse_rules(info: dict) -> dict[str, Rules]:
             step=max(Decimal(lot["stepSize"]), Decimal(market["stepSize"])),
             min_qty=max(Decimal(lot["minQty"]), Decimal(market["minQty"])),
             max_qty=min(Decimal(lot["maxQty"]), Decimal(market["maxQty"])),
-            min_notional=float(filters["MIN_NOTIONAL"]["notional"]))
+            min_notional=float(filters["MIN_NOTIONAL"]["notional"]),
+            tick=Decimal(filters["PRICE_FILTER"]["tickSize"]))
     return rules
 
 
@@ -188,39 +199,51 @@ def plan_orders(weights: dict[str, float], capital: float, positions: dict[str, 
 
 
 # ---------- trading ----------
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
 class PortfolioBot:
     def __init__(self, trade: FuturesClient, data: FuturesClient,
-                 capital: float | None = None, state_file: Path = STATE_FILE,
-                 history_file: Path = HISTORY_FILE, pause_s: float = 0.25):
+                 capital: float | None = None, folder: Path = ROOT, pause_s: float = 0.25):
         self.trade = trade
         self.data = data
         self.capital = capital
-        self.state_file = state_file
-        self.history_file = history_file
+        self.state_file = folder / STATE_FILE.name
+        self.history_file = folder / HISTORY_FILE.name
+        self.halt_file = folder / HALT_FILE.name
         self.pause_s = pause_s
+        self.state = State.load(self.state_file)
+        self.over_limit = 0     # checks in a row that were past a loss limit
+        self.stops_due = 0.0    # when to look at the stops held by Binance again
 
-    # Coins this bot has traded. Written before each order, so a crash can't
-    # leave a position the bot does not recognise as its own.
-    def load_owned(self) -> set[str]:
-        if not self.state_file.is_file():
-            return set()
-        return set(json.loads(self.state_file.read_text())["symbols"])
+    # ----- what the bot holds -----
+    def save(self) -> None:
+        self.state.save(self.state_file)
 
-    def save_owned(self, owned: set[str]) -> None:
-        temporary = self.state_file.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"symbols": sorted(owned)}))
-        os.replace(temporary, self.state_file)
+    def own_positions(self) -> dict[str, Position]:
+        """Open positions, leaving out any in a coin this bot never traded."""
+        owned = set(self.state.symbols)
+        return {s: p for s, p in self.trade.positions().items() if s in owned}
 
-    def own_positions(self) -> dict[str, float]:
-        positions = self.trade.positions()
-        foreign = set(positions) - self.load_owned()
+    def foreign_symbols(self) -> set[str]:
+        return set(self.trade.positions()) - set(self.state.symbols)
+
+    def refuse_foreign_positions(self) -> None:
+        foreign = self.foreign_symbols()
         if foreign:
             raise SystemExit(
                 "The account has positions this bot did not open: "
                 f"{', '.join(sorted(foreign))}. Close them on Binance first, and "
                 "don't run bot.run on the same account.")
-        return positions
 
+    def equity(self) -> float:
+        return float(self.trade.account()["totalMarginBalance"])
+
+    def traded_capital(self, equity: float) -> float:
+        return min(self.capital or float("inf"), equity)
+
+    # ----- the daily plan -----
     def targets(self) -> dict[str, float]:
         """Today's weight per coin."""
         rules = parse_rules(self.trade.exchange_info())
@@ -233,24 +256,36 @@ class PortfolioBot:
             log.info("%-8s long %4.0f%%  short %4.0f%% of capital", name,
                      100 * part.clip(lower=0).sum(), -100 * part.clip(upper=0).sum())
         total = sum(parts.values())
-        return total[total.abs() > 1e-9].to_dict()
+        weights = total[total.abs() > 1e-9].to_dict()
 
-    def equity(self) -> float:
-        return float(self.trade.account()["totalMarginBalance"])
+        # A coin that hit its stop sits out until the next weekly rebalance.
+        last_day = f"{market.close.index[-1]:%Y-%m-%d}"
+        blocked = {s for s, until in self.state.blocked.items() if last_day < until}
+        for symbol in sorted(blocked & set(weights)):
+            log.info("%s was stopped out and sits out until %s", symbol,
+                     self.state.blocked[symbol])
+        foreign = self.foreign_symbols() & set(weights)
+        for symbol in sorted(foreign):
+            log.warning("%s has a position this bot did not open; leaving it alone", symbol)
+        return {s: w for s, w in weights.items() if s not in blocked | foreign}
 
-    def plan(self, weights, capital):
-        return plan_orders(weights, capital, self.own_positions(),
-                           self.trade.mark_prices(), parse_rules(self.trade.exchange_info()))
+    def plan(self, weights: dict[str, float], capital: float) -> list[Order]:
+        held = {s: p.quantity for s, p in self.own_positions().items()}
+        return plan_orders(weights, capital, held, self.trade.mark_prices(),
+                           parse_rules(self.trade.exchange_info()))
 
-    def execute(self, orders: list[Order]) -> int:
-        """Place the orders and return how many failed."""
-        owned = self.load_owned()
-        failed = 0
+    # ----- orders -----
+    def execute(self, orders: list[Order]) -> None:
         for order in orders:
-            if order.symbol not in owned:
-                owned.add(order.symbol)
-                self.save_owned(owned)
             if not order.reduce_only:
+                if self.halted():
+                    log.warning("Stop requested: not opening anything else")
+                    return
+                # Saved before the order, so a crash can't leave a position the
+                # bot does not recognise as its own.
+                if order.symbol not in self.state.symbols:
+                    self.state.symbols.append(order.symbol)
+                    self.save()
                 self.set_leverage(order.symbol)
             try:
                 self.trade.market_order(order.symbol, order.side, abs(order.quantity),
@@ -258,10 +293,8 @@ class PortfolioBot:
                 log.info("%s %s %s%s", order.side, f"{abs(order.quantity):f}", order.symbol,
                          " (reduce)" if order.reduce_only else "")
             except (BinanceError, requests.RequestException) as e:
-                failed += 1
                 log.warning("Order for %s failed: %s", order.symbol, e)
             time.sleep(self.pause_s)
-        return failed
 
     def set_leverage(self, symbol: str) -> None:
         try:
@@ -284,51 +317,207 @@ class PortfolioBot:
         if left:
             log.warning("Not at target after 3 passes: %s", ", ".join(left))
 
+    def close_all(self) -> None:
+        self.move_to({}, 0.0)
+        self.after_trading()
+
+    def after_trading(self) -> None:
+        """Note which shorts are meant to be open and line the stops up with them."""
+        positions = self.own_positions()
+        self.state.shorts = sorted(s for s, p in positions.items() if p.quantity < 0)
+        self.save()
+        self.place_stops(positions)
+
+    # ----- stops on shorts -----
+    def place_stops(self, positions: dict[str, Position]) -> None:
+        """Keep one stop on Binance per short. It works even if this computer is off."""
+        self.stops_due = time.monotonic() + STOP_CHECK_S
+        rules = parse_rules(self.trade.exchange_info())
+        wanted = {}
+        for symbol, p in positions.items():
+            if p.quantity < 0 and symbol in rules:
+                tick = rules[symbol].tick
+                price = Decimal(str(p.entry * (1 + SHORT_STOP)))
+                wanted[symbol] = (price / tick).to_integral_value(ROUND_DOWN) * tick
+        try:
+            current = [o for o in self.trade.stop_orders()
+                       if o["clientAlgoId"].startswith(STOP_PREFIX)]
+        except (BinanceError, requests.RequestException) as e:
+            log.warning("Could not read the stops on Binance: %s", e)
+            return
+        for o in current:
+            symbol = o["symbol"]
+            if symbol in wanted and Decimal(o["triggerPrice"]) == wanted[symbol]:
+                del wanted[symbol]      # already in place
+                continue
+            try:
+                self.trade.cancel_stop(o["algoId"])
+            except (BinanceError, requests.RequestException) as e:
+                log.warning("Could not cancel the old stop on %s: %s", symbol, e)
+        failed = []
+        for n, (symbol, price) in enumerate(sorted(wanted.items())):
+            try:
+                self.trade.place_close_stop(symbol, "BUY", f"{price:f}",
+                                            f"{STOP_PREFIX}{time.time_ns() // 1_000_000}-{n}")
+            except (BinanceError, requests.RequestException) as e:
+                failed.append(symbol)
+                log.warning("Could not place the stop on %s: %s", symbol, e)
+            time.sleep(self.pause_s)
+        if failed:
+            log.warning("%d shorts have no stop on Binance. They are only protected while "
+                        "this bot is running.", len(failed))
+
+    def block(self, symbol: str) -> None:
+        self.state.blocked[symbol] = next_rebalance(utc_now().date(), REBALANCE_WEEKDAY)
+        if symbol in self.state.shorts:
+            self.state.shorts.remove(symbol)
+        self.save()
+
+    def check_shorts(self, positions: dict[str, Position]) -> None:
+        for symbol in list(self.state.shorts):
+            p = positions.get(symbol)
+            if p is None or p.quantity >= 0:
+                log.warning("The short on %s was closed by its stop", symbol)
+                self.block(symbol)
+            elif p.mark >= p.entry * (1 + SHORT_STOP):
+                log.warning("%s rose %.0f%% above its short entry; closing it", symbol,
+                            100 * (p.mark / p.entry - 1))
+                self.trade.market_order(symbol, "BUY", Decimal(str(abs(p.quantity))),
+                                        reduce_only=True)
+                self.block(symbol)
+
+    # ----- loss limits and the emergency stop -----
+    def halted(self) -> bool:
+        return self.halt_file.is_file()
+
+    def halt(self, reason: str) -> None:
+        self.halt_file.write_text(f"{utc_now():%Y-%m-%d %H:%M} UTC: {reason}\n",
+                                  encoding="utf-8")
+
+    def resume(self) -> None:
+        self.halt_file.unlink(missing_ok=True)
+        self.state.day = self.state.paused_day = ""
+        self.state.peak_equity = 0.0
+        self.save()
+
+    def paused(self) -> bool:
+        return self.state.paused_day == utc_now().date().isoformat()
+
+    def check_losses(self, equity: float) -> None:
+        """Pause for the day, or halt, when losses pass a limit.
+
+        It takes two checks in a row, so one odd price can't close everything."""
+        state, today = self.state, utc_now().date().isoformat()
+        if state.day != today:
+            state.day, state.day_equity = today, equity
+            state.peak_equity = max(state.peak_equity, equity)
+            self.save()
+        day_loss = (state.day_equity - equity) / self.traded_capital(state.day_equity)
+        drop = (state.peak_equity - equity) / self.traded_capital(state.peak_equity)
+        if day_loss < MAX_DAILY_LOSS and drop < MAX_DROP:
+            self.over_limit = 0
+            return
+        self.over_limit += 1
+        if self.over_limit < 2:
+            return
+        if drop >= MAX_DROP:
+            log.error("Down %.1f%% from the best balance. Closing everything.", 100 * drop)
+            self.halt(f"down {drop:.1%} from the best balance")
+        elif not self.paused():
+            log.error("Down %.1f%% today. Closing everything until tomorrow's run.",
+                      100 * day_loss)
+            state.paused_day = today
+            self.save()
+
+    # ----- running -----
+    def watch(self) -> None:
+        """One check of the open positions."""
+        self.check_losses(self.equity())
+        positions = self.own_positions()
+        if self.halted() or self.paused():
+            if positions:
+                self.close_all()
+            return
+        self.check_shorts(positions)
+        if time.monotonic() >= self.stops_due:
+            self.trade.sync_time()
+            self.place_stops(self.own_positions())
+
     def run_day(self) -> None:
-        self.own_positions()   # refuse early, before the slow download
+        if self.paused():
+            log.info("The daily loss limit was hit today; trading resumes tomorrow")
+            return
+        self.check_shorts(self.own_positions())   # a stop may have fired while off
         weights = self.targets()
-        capital = min(self.capital or float("inf"), self.equity())
-        self.move_to(weights, capital)
+        equity = self.equity()
+        self.check_losses(equity)
+        try:
+            self.move_to(weights, self.traded_capital(equity))
+        finally:
+            self.after_trading()
         self.record()
 
     def record(self) -> None:
-        equity, prices = self.equity(), self.trade.mark_prices()
-        values = [q * prices[s] for s, q in self.own_positions().items()]
+        equity = self.equity()
+        values = [p.quantity * p.mark for p in self.own_positions().values()]
         longs = sum(v for v in values if v > 0)
         shorts = -sum(v for v in values if v < 0)
         log.info("Equity %.2f USDT, %d positions, long %.2f, short %.2f",
                  equity, len(values), longs, shorts)
         new = not self.history_file.is_file()
-        with self.history_file.open("a", newline="") as f:
+        with self.history_file.open("a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             if new:
                 writer.writerow(["time_utc", "equity", "positions", "long", "short"])
-            writer.writerow([f"{dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M}",
-                             f"{equity:.2f}", len(values), f"{longs:.2f}", f"{shorts:.2f}"])
+            writer.writerow([f"{utc_now():%Y-%m-%d %H:%M}", f"{equity:.2f}",
+                             len(values), f"{longs:.2f}", f"{shorts:.2f}"])
 
     def show_plan(self) -> None:
         weights = self.targets()
-        capital = min(self.capital or float("inf"), self.equity())
+        equity = self.equity()
+        capital = self.traded_capital(equity)
         prices = self.trade.mark_prices()
         orders = self.plan(weights, capital)
-        log.info("Equity %.2f USDT, trading with %.2f", self.equity(), capital)
+        log.info("Equity %.2f USDT, trading with %.2f", equity, capital)
         for o in orders:
             log.info("would %-4s %-16s %10.2f USDT", o.side, o.symbol,
                      abs(float(o.quantity)) * prices[o.symbol])
         log.info("%d orders planned, none placed", len(orders))
+        stops = [o for o in self.trade.stop_orders()
+                 if o["clientAlgoId"].startswith(STOP_PREFIX)]
+        log.info("%d stops held by Binance", len(stops))
+
+    def step(self, next_run: dt.datetime) -> dt.datetime:
+        """One pass of the main loop. Returns when the next daily run is due.
+
+        No error here may end the bot, because open positions still need watching."""
+        try:
+            self.watch()
+            if self.halted() and not self.own_positions():
+                self.after_trading()    # clear leftover stops
+                raise SystemExit("Stopped, with every position closed. To trade again, run "
+                                 "python -m bot.portfolio --resume and start the bot.")
+        except Exception as e:
+            log.warning("Position check failed, trying again in %d s: %s", WATCH_S, e)
+        if self.halted() or utc_now() < next_run:
+            return next_run
+        try:
+            self.trade.sync_time()
+            self.run_day()
+        except Exception as e:
+            log.warning("Today's run failed, retrying in %d s: %s", RETRY_S, e,
+                        exc_info=not isinstance(e, (BinanceError, requests.RequestException)))
+            return utc_now() + dt.timedelta(seconds=RETRY_S)
+        next_run = utc_now() + dt.timedelta(seconds=seconds_to_next_run(utc_now()))
+        log.info("Next run at %s UTC. Checking positions every %d s until then.",
+                 f"{next_run:%Y-%m-%d %H:%M}", WATCH_S)
+        return next_run
 
     def run_forever(self) -> None:
+        next_run = utc_now()
         while True:
-            try:
-                self.trade.sync_time()
-                self.run_day()
-            except (BinanceError, requests.RequestException, RuntimeError) as e:
-                log.warning("Today's run failed, retrying in %d s: %s", RETRY_S, e)
-                time.sleep(RETRY_S)
-                continue
-            wait = seconds_to_next_run(dt.datetime.now(dt.timezone.utc))
-            log.info("Next run in %.1f hours", wait / 3600)
-            time.sleep(wait)
+            next_run = self.step(next_run)
+            time.sleep(WATCH_S)
 
 
 def seconds_to_next_run(now: dt.datetime) -> float:
@@ -344,12 +533,16 @@ def main():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="show the plan, place no orders")
     mode.add_argument("--once", action="store_true", help="trade today's plan and exit")
-    mode.add_argument("--close", action="store_true", help="close every position and exit")
+    mode.add_argument("--close", action="store_true",
+                      help="close every position and stay stopped until --resume")
+    mode.add_argument("--resume", action="store_true", help="allow trading again after a stop")
     args = p.parse_args()
 
+    # Some coin names use Chinese characters, which a Windows console may not print.
+    sys.stderr.reconfigure(errors="backslashreplace")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(),
-                                  logging.FileHandler(ROOT / "portfolio.log")])
+                                  logging.FileHandler(ROOT / "portfolio.log", encoding="utf-8")])
     cfg = load_config()
     if cfg.live:
         raise SystemExit("The portfolio bot is demo only for now. Set BINANCE_LIVE=false in .env.")
@@ -357,19 +550,37 @@ def main():
 
     trade = FuturesClient(cfg.rest_url, cfg.api_key, cfg.api_secret)
     bot = PortfolioBot(trade, FuturesClient(LIVE_REST), capital)
+    if args.close:
+        bot.halt("closed by hand")   # first, so a bot in another window stops opening
+        trade.sync_time()
+        bot.close_all()
+        bot.record()
+        log.info("Trading is stopped. Run --resume to allow it again.")
+        return
+
+    lock = None if args.check else InstanceLock(LOCK_FILE)  # held until the bot exits
+    if args.resume:
+        bot.resume()
+        log.info("Trading is allowed again. Start the bot with: python -m bot.portfolio")
+        return
+    if bot.halted():
+        reason = bot.halt_file.read_text(encoding="utf-8").strip()
+        log.warning("Trading is stopped (%s). Use --resume to allow it again.", reason)
     trade.sync_time()
     if trade.hedge_mode():
         raise SystemExit("Switch the demo account to one-way position mode first "
                          "(futures page, Preferences, Position Mode).")
+    bot.refuse_foreign_positions()
     if args.check:
         bot.show_plan()
-    elif args.close:
-        bot.move_to({}, 0.0)
-        bot.record()
     elif args.once:
-        bot.run_day()
+        if not bot.halted():
+            bot.run_day()
     else:
-        bot.run_forever()
+        try:
+            bot.run_forever()
+        except KeyboardInterrupt:
+            log.info("Bot stopped. Positions stay open; use --close to close them.")
 
 
 if __name__ == "__main__":

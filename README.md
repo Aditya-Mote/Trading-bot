@@ -28,15 +28,29 @@ A second, separate bot that trades about 40 coins once a day. It runs three stra
 pip install -r requirements.txt
 python -m bot.portfolio --check   # show today's plan, place no orders
 python -m bot.portfolio           # trade now, then daily at 00:05 UTC while it is running
-python -m bot.portfolio --close   # close everything it opened
+python -m bot.portfolio --close   # emergency stop: close everything and stay stopped
+python -m bot.portfolio --resume  # allow trading again after a stop
 ```
 
 - Total positions average about 0.6 times the account and peaked just under 1 in the backtest. The `LEVERAGE` setting is not used.
 - Signals use Binance's real market data. Orders go to the demo account, and the bot refuses to start with `BINANCE_LIVE=true`.
 - It needs an account to itself, in one-way position mode. It stops if it finds a position it did not open.
-- Stops are checked once a day at the close. There are no stop orders on the exchange.
 - If the computer is off, positions stay as they are. The next run works out the current plan and catches up.
 - `portfolio_history.csv` gets one line per run with the equity, and `portfolio.log` has every order.
+
+**Safety.** Between daily runs the bot checks its positions every minute.
+
+- **Stop on every short:** closes it at 50% above the entry price. Binance holds the stop, so it works with the computer off, and the bot
+  also checks it itself. The coin then sits out until the next weekly rebalance.
+- **Daily loss limit:** down 8% since the start of the UTC day (or since the bot first started that day), it closes everything and starts again with the next daily run.
+- **Drop limit:** down 30% from the best balance, it closes everything and stays stopped until `--resume`.
+- **Emergency stop:** run `--close` in any window. A bot running in another window closes and exits too.
+- **Crashes and lost internet:** network errors are retried without ending the bot. After a restart it picks up its positions from
+  Binance and `portfolio_state.json`. It does not start itself after a reboot.
+- Only one copy can run at a time.
+
+The two loss limits need the bot to be running. Longs have no stop of their own, because stops on longs lost money in the backtest.
+Taking money out of the account looks like a loss to the limits, so run `--resume` after a withdrawal. The limits are in `bot/safety.py`.
 
 The backtest results and their limits are in [research/README.md](research/README.md).
 
