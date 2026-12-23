@@ -11,15 +11,20 @@ September 2020. Costs are 0.08% per side (fee plus slippage), and funding is inc
 
 | Idea | Rule | Sharpe 2020-23 | Sharpe 2024-26 | Return/yr 2024-26 | Worst drop |
 |---|---|---|---|---|---|
-| Funding carry | Weekly, among the 50 most traded coins, buy the 10 with the lowest funding and short the 10 with the highest | 1.73 | 0.82 | 19% | -24% |
+| Funding carry | Weekly, among the 50 most traded coins, buy the 10 with the lowest funding and short the 10 with the highest | 1.85 | 0.88 | 20% | -24% |
 | Trend on BTC and ETH | Long on a new high, short on a new low, trailing stop, averaged over nine lookbacks | 0.63 | 0.63 | 9% | -24% |
-| Momentum ranking | Weekly, buy the 10 strongest of the top 50 and short the 10 weakest | 0.51 | 0.44 | 11% | -35% |
-| Blend of all three | Run them side by side | 1.53 | 1.10 | 16% | -20% |
+| Momentum ranking | Weekly, buy the 10 strongest of the top 50 and short the 10 weakest | 0.41 | 0.43 | 10% | -40% |
+| Blend of all three | Run them side by side | 1.54 | 1.13 | 17% | -20% |
 | Holding BTC, for comparison | | 0.70 | 0.34 | 16% | -79% |
 
 Sharpe is return divided by risk; higher is better. Returns are simple yearly averages
 on capital, without extra leverage. With 0.2% cost per side and entries a day late, the
-blend's 2024-26 Sharpe falls to 0.82 and momentum's to 0.23.
+blend's 2024-26 Sharpe falls to 0.85 and momentum's to 0.22.
+
+The blend is built as a demo bot: see `bot/portfolio.py` and the main README. The bot and
+this backtest share the same signal code, `bot/signals.py`. The first version of these
+numbers let a few delisted coins keep an old position; fixing that moved momentum's worst
+drop from -35% to -40% and changed the blend very little.
 
 ## Tested and dropped
 
@@ -38,7 +43,7 @@ These came from exploratory runs that `ideas.py` does not reproduce.
 
 - About 50 variants were tried, so the best numbers are partly luck. The lookbacks were
   averaged rather than picked, but the choice of ideas was made after seeing both periods.
-- The carry Sharpe's 90% range is roughly 0.5 to 1.9.
+- The carry Sharpe's 90% range is roughly 0.6 to 1.9.
 - Since 2024 all of the carry profit came from funding. Without it the trades lost money.
 - Funding carry holds about 20 coins at once. A sudden jump in one shorted coin hurts:
   the worst single day was -5.4%.

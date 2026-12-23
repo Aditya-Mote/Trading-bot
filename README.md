@@ -16,6 +16,30 @@ The bands are 20 periods at 2 standard deviations on 30m closes. The bot checks 
 
 The exact rules are in `bot/strategy.py`.
 
+## Portfolio bot (three strategies, demo only)
+
+A second, separate bot that trades about 40 coins once a day. It runs three strategies side by side:
+
+- **Funding carry:** each week, buy the coins that pay the lowest funding and short those that pay the highest.
+- **Trend:** buy BTC and ETH on new highs, short them on new lows, with a trailing stop.
+- **Momentum:** each week, buy the strongest coins and short the weakest.
+
+```bash
+pip install -r requirements.txt
+python -m bot.portfolio --check   # show today's plan, place no orders
+python -m bot.portfolio           # trade now, then daily at 00:05 UTC while it is running
+python -m bot.portfolio --close   # close everything it opened
+```
+
+- Total positions average about 0.6 times the account and peaked just under 1 in the backtest. The `LEVERAGE` setting is not used.
+- Signals use Binance's real market data. Orders go to the demo account, and the bot refuses to start with `BINANCE_LIVE=true`.
+- It needs an account to itself, in one-way position mode. It stops if it finds a position it did not open.
+- Stops are checked once a day at the close. There are no stop orders on the exchange.
+- If the computer is off, positions stay as they are. The next run works out the current plan and catches up.
+- `portfolio_history.csv` gets one line per run with the equity, and `portfolio.log` has every order.
+
+The backtest results and their limits are in [research/README.md](research/README.md).
+
 ## Setup
 
 ```bash

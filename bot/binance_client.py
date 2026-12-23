@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import logging
 import time
+from decimal import Decimal
 from urllib.parse import urlencode
 
 import requests
@@ -51,8 +52,11 @@ class FuturesClient:
             raise BinanceError(f"{method} {path} -> {resp.status_code}: {data}")
         return data
 
+    def server_time(self) -> int:
+        return self._request("GET", "/fapi/v1/time")["serverTime"]
+
     def sync_time(self) -> None:
-        server = self._request("GET", "/fapi/v1/time")["serverTime"]
+        server = self.server_time()
         self.time_offset_ms = server - int(time.time() * 1000)
         log.info("Clock offset vs Binance: %d ms", self.time_offset_ms)
 
@@ -69,7 +73,31 @@ class FuturesClient:
     def closes(self, symbol: str, interval: str, limit: int) -> list[float]:
         return [float(k[4]) for k in self.klines(symbol, interval, limit)]
 
+    def exchange_info(self) -> dict:
+        return self._request("GET", "/fapi/v1/exchangeInfo")
+
+    def mark_prices(self) -> dict[str, float]:
+        rows = self._request("GET", "/fapi/v1/premiumIndex")
+        return {r["symbol"]: float(r["markPrice"]) for r in rows}
+
+    def funding_history(self, symbol: str, start_ms: int, limit: int = 1000) -> list:
+        return self._request("GET", "/fapi/v1/fundingRate",
+                             {"symbol": symbol, "startTime": start_ms, "limit": limit})
+
     # ---------- account (signed) ----------
+    def positions(self) -> dict[str, float]:
+        """Every open position, signed: >0 long, <0 short (one-way mode)."""
+        rows = self._request("GET", "/fapi/v3/positionRisk", signed=True)
+        return {r["symbol"]: float(r["positionAmt"]) for r in rows
+                if float(r["positionAmt"]) != 0}
+
+    def account(self) -> dict:
+        return self._request("GET", "/fapi/v3/account", signed=True)
+
+    def hedge_mode(self) -> bool:
+        data = self._request("GET", "/fapi/v1/positionSide/dual", signed=True)
+        return bool(data["dualSidePosition"])
+
     def balance(self) -> list:
         return self._request("GET", "/fapi/v3/balance", signed=True)
 
@@ -98,7 +126,7 @@ class FuturesClient:
     def market_order(self, symbol: str, side: str, quantity: float,
                      reduce_only: bool = False):
         params = {"symbol": symbol, "side": side, "type": "MARKET",
-                  "quantity": f"{quantity:g}"}
+                  "quantity": f"{Decimal(str(quantity)):f}"}
         if reduce_only:
             params["reduceOnly"] = "true"
         return self._request("POST", "/fapi/v1/order", params, signed=True)
