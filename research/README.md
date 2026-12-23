@@ -39,6 +39,23 @@ These came from exploratory runs that `ideas.py` does not reproduce.
 | Long-only trend on the top 20 coins | Sharpe 0.92 to 2023, 0.15 since |
 | Buy sharp dips in an uptrend (top 20) | Sharpe about 0.5, but it earned under 2% a year at the size tested |
 
+## Do stops help?
+
+Blend, with stops checked against each day's high and low, 1% extra slippage on every stop, and the
+coin left out until the next weekly rebalance. This was also an exploratory run.
+
+| Stop | Sharpe 2020-23 | Sharpe 2024-26 | Return/yr 2024-26 | Worst drop |
+|---|---|---|---|---|
+| None | 1.54 | 1.13 | 17% | -20% |
+| 10% on every coin | 0.23 | -0.03 | -1% | -49% |
+| 20% on every coin | 0.66 | 0.52 | 8% | -31% |
+| 50% on every coin | 1.20 | 1.05 | 16% | -20% |
+| 50% on shorts only (used by the bot) | 1.42 | 1.13 | 17% | -20% |
+
+Tight stops sell coins that then recover, so they made both the return and the worst drop worse. The stop on shorts
+is insurance against a coin that multiplies in price, since a short has no upper limit on its loss. If stops fill 10%
+worse than their trigger, it costs about 3 points of return a year.
+
 ## Limits
 
 - About 50 variants were tried, so the best numbers are partly luck. The lookbacks were
@@ -47,7 +64,7 @@ These came from exploratory runs that `ideas.py` does not reproduce.
 - Since 2024 all of the carry profit came from funding. Without it the trades lost money.
 - Funding carry holds about 20 coins at once. A sudden jump in one shorted coin hurts:
   the worst single day was -5.4%.
-- Fills are assumed at the daily close. Intraday liquidation is not modelled, so this
+- Fills are assumed at the daily close. Intraday liquidation and the bot's loss limits are not modelled, so this
   says nothing about high leverage.
 
 ## Published evidence

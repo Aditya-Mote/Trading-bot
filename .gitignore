@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 portfolio_state.json
 portfolio_history.csv
+portfolio_halt.txt
+portfolio.lock
