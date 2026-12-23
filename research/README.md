@@ -40,6 +40,8 @@ These came from exploratory runs that `ideas.py` does not reproduce.
 | Long-only trend on the top 20 coins | Sharpe 0.92 to 2023, 0.15 since |
 | Buy sharp dips in an uptrend (top 20) | Sharpe about 0.5, but it earned under 2% a year at the size tested |
 
+Twelve more ideas were tested as a possible fourth strategy, and none passed: see [fourth/](fourth/README.md).
+
 ## Do stops help?
 
 Blend, with stops checked against each day's high and low, 1% extra slippage on every stop, and the
