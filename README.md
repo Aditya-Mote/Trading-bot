@@ -16,6 +16,55 @@ The bands are 20 periods at 2 standard deviations on 30m closes. The bot checks 
 
 The exact rules are in `bot/strategy.py`.
 
+### Optional RSI / KDJ confirmation
+
+The 2022-23 bot also used RSI and KDJ, but that code was lost. They are back as optional filters on entries,
+scored on the same 30m candles as the bands, with the still-open candle included. Both are **off by default**, so the bot trades exactly as above until you switch one on in `.env`.
+
+- `RSI_FILTER=true`: RSI(14). A long opens only if RSI is at most `RSI_LONG_MAX` (45), and a short only if RSI is at least `RSI_SHORT_MIN` (55).
+- `KDJ_FILTER=true`: KDJ(9,3,3). A long opens only if K is above D (momentum turned up), and a short only if K is below D.
+
+With both on, both must agree. If a filter rejects a bounce, that setup is dropped and the side re-arms from scratch.
+Filters never block an exit or a stop loss. If there isn't enough history for a value, entries are blocked.
+The math is in `bot/indicators.py` (no TA library needed) and the rules are in `bot/filters.py`.
+
+### Breakout strategy (experimental)
+
+`STRATEGY=breakout` in `.env` (or `--strategy breakout` / `--strategies breakout` in the backtest) makes the opposite bet to the bounce.
+It goes long when price closes above the upper band and short when it closes below the lower band. It exits when price closes back across the middle band, or at the stop.
+After a trade ends, that side waits until price is back inside the band before it can trade again. Leave RSI/KDJ off with it: their thresholds were chosen for bounces.
+The code is in `bot/breakout.py`. A year of backtests showed the bounce strategy losing money even before fees, which is why this exists.
+
+### Stop-loss options
+
+`STOP_MODE` in `.env` (default `band`) picks the stop. The backtest takes the same thing as `--stop` / `--stop-mult`.
+
+- `band`: the original stop. `STOP_MULT` scales its distance (1 = original, 1.5 = 50% wider).
+- `atr`: fixed at entry minus (long) or plus (short) `STOP_MULT` x ATR(`ATR_PERIOD`) of the band candles.
+- `pct`: fixed at entry -/+ `STOP_MULT` percent.
+- `trail` (breakout only): a trailing stop `STOP_MULT` x ATR behind the best close since entry.
+
+## Finding settings: the sweep
+
+```bash
+python -m bot.backtest --sweep
+```
+
+This downloads 90 days of TRX, XRP, DOGE, ETH and BTC and runs every combination of band interval (15m, 30m, 1h, 4h),
+entry filter (off, RSI), stop (band x1/1.5/2, ATR x1.5/2/3, 1%/2%) and leverage (29x, 10x, 5x). That is 960 runs and takes a few minutes.
+Every list can be changed (`--symbols`, `--band-intervals`, `--filters`, `--stops`, `--leverages`, `--days`).
+
+The days are split: combos are ranked on the first two thirds (train) and then shown on the last third (test), which played no part in picking them.
+**Only trust a combo that is profitable in both, with a decent number of trades.** With hundreds of combos, some will look great in train by luck alone.
+Every result is written to `sweep.csv`.
+
+Trades are sized in USDT (`--notional`, default 250, about the bot's TRX size), so coins at different prices compare fairly.
+Add `--strategies bounce,breakout` to compare both strategies. Downloaded candles are cached in `data/`, and a later run only fetches what's new.
+The backtest also models liquidation: if a 1m candle's high/low reaches the liquidation price for that leverage (maintenance margin rate `--mmr`, default 1%), the trade loses its whole margin.
+
+Leverage on its own doesn't change the PnL in USDT for the same position size. It changes how much margin is tied up, and how close the liquidation price is.
+At 29x a move of about 2.5% against the position liquidates it.
+
 ## Portfolio bot (three strategies, demo only)
 
 A second, separate bot that trades about 40 coins once a day. It runs three strategies side by side:
@@ -65,12 +114,20 @@ cp .env.example .env      # then put your DEMO API key and secret in .env
 To get demo keys, log in at https://demo.binance.com, open the futures page, then go to API Management and choose Create API.
 Never commit keys. `.env` is git-ignored.
 
+## Run on a server
+
+To run it 24/7 on a free Oracle Cloud VM with systemd, see [docs/DEPLOY_ORACLE.md](docs/DEPLOY_ORACLE.md).
+
 ## Run
 
 ```bash
 python -m bot.run --check   # checks keys, prints balance and bands, places no orders
 python -m bot.run           # trades on demo (BINANCE_LIVE=false)
 python -m bot.backtest --days 30 --trades-csv trades.csv
+python -m bot.backtest --days 30 --compare   # no filter vs RSI vs KDJ vs both
+python -m bot.backtest --days 30 --no-rsi    # override RSI_FILTER from .env for one run
+python -m bot.backtest --days 30 --stop atr --stop-mult 2 --leverage 5 --band-interval 1h
+python -m bot.backtest --sweep               # many combos with a train/test split
 python -m pytest -q
 ```
 
@@ -79,6 +136,27 @@ ever differs from what the bot expects. Logs go to `bot.log`.
 
 To trade with real money, set `BINANCE_LIVE=true` and use a live key. Give that key Futures permission only,
 with withdrawals off and IP-restricted to the server.
+
+## Backtest reports
+
+```bash
+python -m bot.backtest --days 30 --html report.html --trades-csv trades.csv --equity-csv equity.csv
+python -m bot.backtest --ticks-csv TRXUSDT-1m-2024-01.csv --html report.html   # offline, from a CSV
+python -m bot.backtest --synthetic --days 30 --html report.html                # random data, no network
+```
+
+The console summary and the HTML report show trade count, win rate, gross PnL, fees, net PnL, average win and loss,
+profit factor, max drawdown, losing streak, and results by side and exit reason. The HTML report adds an equity curve,
+a drawdown chart and every trade.
+
+The leverage table replays the strategy at 1x to 75x (`--leverages-table 5,10,29`) with the same position size. Leverage changes
+the margin each trade needs, the return on that margin, and how far price can move against a trade before it is liquidated
+(1/leverage minus `--mmr`, default 1%). Liquidations are checked against each 1m candle's high and low. Funding fees are not included.
+
+The report works with every strategy, stop and filter option above. With `--compare`, the files cover the last of the four runs.
+
+`--ticks-csv` reads Binance kline CSVs such as the monthly files from data.binance.vision, the `data/` cache files, or plain
+`open_ms,close` rows. Bands are built from the ticks unless you also pass `--bands-csv`.
 
 ## API notes (checked against Binance docs, Dec 2026)
 

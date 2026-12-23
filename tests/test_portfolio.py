@@ -414,3 +414,22 @@ def test_check_places_nothing(setup):
     fake, bot = setup
     bot.show_plan()
     assert fake.orders == [] and fake.stops == {} and not bot.state_file.exists()
+
+
+def test_loss_limit_hit_during_the_daily_run_opens_nothing(setup):
+    fake, bot = setup
+    bot.check_losses(1000.0)
+    bot.check_losses(900.0)     # first bad check
+    fake.wallet = 900.0
+    bot.run_day()               # second one, inside the run
+    assert bot.paused() and not fake.orders
+
+
+@pytest.mark.parametrize("quantity, sent", [
+    (740.0, "740"), (0.015, "0.015"), (Decimal("1234567.80"), "1234567.8"), (700, "700")])
+def test_order_quantity_has_no_trailing_zeros(monkeypatch, quantity, sent):
+    client = FuturesClient("https://example.invalid", "k", "s")
+    seen = {}
+    monkeypatch.setattr(client, "_request", lambda m, p, params, signed: seen.update(params))
+    client.market_order("TRXUSDT", "BUY", quantity)
+    assert seen["quantity"] == sent

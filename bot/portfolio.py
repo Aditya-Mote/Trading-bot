@@ -451,6 +451,8 @@ class PortfolioBot:
         weights = self.targets()
         equity = self.equity()
         self.check_losses(equity)
+        if self.halted() or self.paused():
+            return      # just hit a loss limit; the next watch() closes everything
         try:
             self.move_to(weights, self.traded_capital(equity))
         finally:

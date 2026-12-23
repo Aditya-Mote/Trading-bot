@@ -106,6 +106,11 @@ class FuturesClient:
     def closes(self, symbol: str, interval: str, limit: int) -> list[float]:
         return [float(k[4]) for k in self.klines(symbol, interval, limit)]
 
+    def candles(self, symbol: str, interval: str, limit: int):
+        """[(open_ms, high, low, close)] oldest first; the last may still be open."""
+        return [(int(k[0]), float(k[2]), float(k[3]), float(k[4]))
+                for k in self.klines(symbol, interval, limit)]
+
     def exchange_info(self) -> dict:
         return self._request("GET", "/fapi/v1/exchangeInfo")
 
@@ -174,7 +179,7 @@ class FuturesClient:
     def market_order(self, symbol: str, side: str, quantity: float,
                      reduce_only: bool = False):
         params = {"symbol": symbol, "side": side, "type": "MARKET",
-                  "quantity": f"{Decimal(str(quantity)):f}"}
+                  "quantity": f"{Decimal(str(quantity)).normalize():f}"}
         if reduce_only:
             params["reduceOnly"] = "true"
         return self._request("POST", "/fapi/v1/order", params, signed=True)
