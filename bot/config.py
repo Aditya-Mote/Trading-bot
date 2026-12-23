@@ -1,0 +1,72 @@
+"""Settings, read from environment variables (or a local .env file).
+
+API keys are never written in code. Put them in your shell environment or in a
+`.env` file next to this repo (it is git-ignored). See `.env.example`.
+"""
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+LIVE_REST = "https://fapi.binance.com"
+LIVE_WS = "wss://fstream.binance.com"
+DEMO_REST = "https://demo-fapi.binance.com"
+DEMO_WS = "wss://demo-fstream.binance.com"
+
+
+def _load_dotenv(path: Path) -> None:
+    """Tiny .env reader so we don't need an extra dependency."""
+    if not path.is_file():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+@dataclass(frozen=True)
+class Config:
+    api_key: str
+    api_secret: str
+    live: bool
+    symbol: str
+    quantity: float
+    leverage: int
+    band_interval: str   # candles the Bollinger Bands are built from
+    band_length: int
+    band_k: float
+    tick_interval: str   # candle whose close drives each strategy step
+
+    @property
+    def rest_url(self) -> str:
+        return LIVE_REST if self.live else DEMO_REST
+
+    @property
+    def ws_url(self) -> str:
+        return LIVE_WS if self.live else DEMO_WS
+
+
+def load_config(require_keys: bool = True) -> Config:
+    _load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+    env = os.environ
+    api_key = env.get("BINANCE_API_KEY", "")
+    api_secret = env.get("BINANCE_API_SECRET", "")
+    if require_keys and not (api_key and api_secret):
+        raise SystemExit(
+            "Set BINANCE_API_KEY and BINANCE_API_SECRET (see .env.example)."
+        )
+    live = env.get("BINANCE_LIVE", "false").lower() in ("1", "true", "yes")
+    return Config(
+        api_key=api_key,
+        api_secret=api_secret,
+        live=live,
+        symbol=env.get("SYMBOL", "TRXUSDT").upper(),
+        quantity=float(env.get("QUANTITY", "740")),
+        leverage=int(env.get("LEVERAGE", "29")),
+        band_interval=env.get("BAND_INTERVAL", "30m"),
+        band_length=int(env.get("BAND_LENGTH", "20")),
+        band_k=float(env.get("BAND_K", "2")),
+        tick_interval=env.get("TICK_INTERVAL", "1m"),
+    )

@@ -1,2 +1,8 @@
-research/data/
+.env
+*.log
+data/
 __pycache__/
+.pytest_cache/
+.venv/
+portfolio_state.json
+portfolio_history.csv
