@@ -12,6 +12,7 @@ import re
 import time
 import urllib.request
 import zipfile
+from decimal import Decimal
 from urllib.parse import quote
 
 import pandas as pd
@@ -70,6 +71,12 @@ def download(pool, symbols, kind, interval=""):
     return rows
 
 
+def quantity_step(rows):
+    """Smallest order step, read from the decimals in the last four weeks of volume."""
+    places = max(-Decimal(r[5]).normalize().as_tuple().exponent for r in rows[-28:])
+    return 10.0 ** -max(places, 0)
+
+
 def find_non_crypto(close, volume):
     """Stock, ETF and commodity perps: listed since 2025, much quieter at weekends."""
     weekend = close.index.dayofweek >= 5
@@ -87,25 +94,34 @@ def main():
         candles = download(pool, symbols, "klines", "1d")
         funding_rows = download(pool, symbols, "fundingRate")
 
-    close, volume, funding = {}, {}, {}
+    close, high, low, volume, funding, midnight, step = {}, {}, {}, {}, {}, {}, {}
     for symbol, rows in candles.items():
         if len(rows) < 30:
             continue
         index = pd.to_datetime([int(r[0]) for r in rows], unit="ms")
         frame = pd.DataFrame({"close": [float(r[4]) for r in rows],
+                              "high": [float(r[2]) for r in rows],
+                              "low": [float(r[3]) for r in rows],
                               "volume": [float(r[7]) for r in rows]}, index)
         frame = frame[~frame.index.duplicated()].sort_index()
         close[symbol], volume[symbol] = frame["close"], frame["volume"]
+        step[symbol] = quantity_step(rows)
+        high[symbol], low[symbol] = frame["high"], frame["low"]
     for symbol, rows in funding_rows.items():
         index = pd.to_datetime([int(r[0]) for r in rows], unit="ms")
         rates = pd.Series([float(r[-1]) for r in rows], index)
         funding[symbol] = rates.groupby(index.floor("D")).sum()
+        # The 00:00 payment alone: the bot trades at 00:05, just after it.
+        at_midnight = rates[index.hour == 0]
+        midnight[symbol] = at_midnight.groupby(at_midnight.index.floor("D")).sum()
 
     close = pd.DataFrame(close).sort_index().asfreq("D")
     volume = pd.DataFrame(volume).reindex_like(close)
     funding = pd.DataFrame(funding).reindex_like(close)
+    extra = {name: pd.DataFrame(table).reindex_like(close) for name, table in
+             (("high", high), ("low", low), ("midnight_funding", midnight))}
     DATA.mkdir(exist_ok=True)
-    pd.to_pickle({"close": close, "volume": volume, "funding": funding,
+    pd.to_pickle({"close": close, "volume": volume, "funding": funding, **extra, "step": pd.Series(step),
                   "non_crypto": find_non_crypto(close, volume)}, DATA / "panel.pkl")
     print(f"{close.shape[1]} coins, {close.index[0]:%Y-%m-%d} to {close.index[-1]:%Y-%m-%d}")
 
