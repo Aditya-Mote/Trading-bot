@@ -26,13 +26,13 @@ PUMPS = (0.5, 0.7, 1.0)
 CANDLES = {"1h": HOUR, "2h": 2 * HOUR, "4h": 4 * HOUR}
 BIG_FALL = 0.05
 ENTRIES = ("now", "15m")
-TARGETS = {"2%": 0.02, "6%": 0.06, "none": 0.0}
-STOPS = ("4%", "peak", "none")
+TARGETS = {"2%": 0.02, "3%": 0.03, "4%": 0.04}
+STOPS = ("4%", "8%", "peak", "none")
 PUMP_GAP, WAIT_RED, WAIT_ENTRY, HOLD = 3 * DAY, 2 * DAY, 4 * HOUR, DAY
 QUARTER = 3                      # 15 minutes in five-minute bars
 LEVERAGE, LIQUIDATION = 5, 0.175
 TAKER, MAKER = 0.0005, 0.0002
-MAIN = "100% 1h clear 15m target 6% stop peak"
+MAIN = "100% 1h clear 15m target 4% stop 8%"
 
 
 @nb.njit(cache=True)
@@ -135,9 +135,11 @@ def trades_in(coin, since):
             if coin.start + i < since or i + 2 >= coin.size:
                 continue
             for (goal, target), stop in itertools.product(TARGETS.items(), STOPS):
-                level = {"4%": coin.open[i + 1] * 1.04, "peak": peak * 1.01, "none": 0.0}[stop]
+                price = coin.open[i + 1]
+                level = {"4%": price * 1.04, "8%": price * 1.08, "peak": peak * 1.01,
+                         "none": 0.0}[stop]
                 row = dict(rule=f"{setup} target {goal} stop {stop}", symbol=coin.symbol,
-                           bar=coin.start + i, price=coin.open[i + 1])
+                           bar=coin.start + i)
                 for name, slip in costs.items():
                     row[name], exit_bar, how = short(coin.open, coin.high, coin.low, coin.close,
                                                      coin.funding, slip, i, target, level)
@@ -159,13 +161,14 @@ def load(since, until):
 def summary(trades):
     """Averages in % of the money put in, that is five times the price move."""
     margin = 100 * LEVERAGE
+    win = margin * trades.measured[trades.measured > 0].mean()
+    loss = -margin * trades.measured[trades.measured <= 0].mean()
     return pd.Series(dict(
         trades=len(trades), average=margin * trades.measured.mean(),
         harsh=margin * trades.harsh.mean(), t=t_value(trades, "measured"),
-        won=100 * (trades.measured > 0).mean(), hit_target=100 * (trades.how == 1).mean(),
+        won=100 * (trades.measured > 0).mean(), break_even=100 * loss / (loss + win), hit_target=100 * (trades.how == 1).mean(),
         stopped=100 * (trades.how == 2).mean(), liquidated=100 * (trades.how == 3).mean(),
-        average_win=margin * trades.measured[trades.measured > 0].mean(),
-        average_loss=margin * trades.measured[trades.measured <= 0].mean()))
+        average_win=win, average_loss=-loss))
 
 
 def yearly(trades):
