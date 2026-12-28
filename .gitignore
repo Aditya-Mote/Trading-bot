@@ -13,3 +13,5 @@ pump_watch.db*
 pump_watch.lock
 pump_trades.csv
 pump_books.csv
+demo_report*.html
+demo_report_data.*

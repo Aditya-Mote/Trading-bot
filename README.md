@@ -102,6 +102,30 @@ python -m bot.portfolio --resume  # allow trading again after a stop
 The two loss limits need the bot to be running. Longs have no stop of their own, because stops on longs lost money in the backtest.
 Taking money out of the account looks like a loss to the limits, so run `--resume` after a withdrawal. The limits are in `bot/safety.py`.
 
+### Daily demo report
+
+```bash
+python -m bot.demo_report            # write demo_report.html and open it
+python -m bot.demo_report --sample   # see what it looks like, with made-up data
+```
+
+The report puts the demo account next to what the backtest gives for the same days. It only reads, so it can run while
+the bot is running. Run it any time after 00:30 UTC, at least once every two months, because Binance deletes account
+history after three months. What it has read is kept in `demo_report_data.json`.
+
+- **Checks:** whether every short has its stop, missed or late days, costs, funding, and whether the bot follows the strategy.
+- **Result:** balance, drop from the best balance, and demo against backtest per day. The day the bot started is left out.
+- **By strategy:** an estimate, because the strategies share positions. Each one is credited with the position it asked for.
+- **Slippage:** each fill against the mark price at the start of its minute.
+
+Four to eight weeks can show whether the bot trades as designed. They can't show whether the strategies make money.
+
+To get it every morning on Windows, run this once in the bot's folder (pick a time after 00:30 UTC):
+
+```bat
+schtasks /create /tn "Demo report" /sc daily /st 09:00 /tr "\"%CD%\deploy\daily_report.bat\""
+```
+
 The backtest results and their limits are in [research/README.md](research/README.md).
 
 ## Pump watcher (pretend trades only)
