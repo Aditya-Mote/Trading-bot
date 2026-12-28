@@ -126,6 +126,26 @@ def test_costs_are_measured(folder):
     assert levels(r)["Trading costs far more than assumed"] == "bad"
 
 
+@pytest.mark.parametrize("off, effect", [(0.93, 1), (1.07, -1)])
+def test_one_odd_demo_price_does_not_hide_the_costs(folder, off, effect):
+    e = run_sample(folder)
+    normal = build_report(e, e, folder, Store()).costs["slippage"]
+    t = max((t for t in e.fills if t["side"] == "BUY"),
+            key=lambda t: float(t["price"]) * float(t["qty"]))
+    mark = e.mark(t["symbol"], t["time"] - t["time"] % 60_000)
+    t["price"] = str(mark * off)
+    r = build_report(e, e, folder, Store())
+    assert r.costs["slippage"] == pytest.approx(normal, abs=3e-5)
+    assert r.costs["odd"] == {t["symbol"]: pytest.approx(effect * 0.07 * mark * float(t["qty"]))}
+    assert levels(r)["Some demo prices were far from the real market"] == "warn"
+    assert levels(r)["Trading costs are as assumed"] == "ok"
+
+
+def test_costs_below_zero_are_not_called_ok(folder):
+    _, r = report_for(folder, slippage=-0.002)
+    assert levels(r)["Trading costs look too low"] == "warn"
+
+
 def test_a_balance_reset_is_noticed(folder):
     e = run_sample(folder)
     e.wallet += 3000        # nothing in the account history explains this
