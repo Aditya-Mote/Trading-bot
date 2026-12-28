@@ -9,3 +9,5 @@ portfolio_state.json
 portfolio_history.csv
 portfolio_halt.txt
 portfolio.lock
+demo_report*.html
+demo_report_data.*
