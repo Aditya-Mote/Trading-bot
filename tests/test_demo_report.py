@@ -60,11 +60,14 @@ def test_backtest_days_match_the_research_backtest():
 def test_replayed_market_gives_the_same_weights_as_the_full_history(folder):
     e = run_sample(folder)
     start = e.close.index[-31]
+    pages, history = [], e.funding_history
+    e.funding_history = lambda *a: pages.append(a[0]) or history(*a)
     market = demo_data.load_market_history(e, list(e.close), start, e.now)
     full = blend(Market(e.close, e.volume, e.funding))
     got = blend(market).loc[start:]
     pd.testing.assert_frame_equal(got, full.loc[got.index, got.columns],
                                   check_freq=False, check_index_type=False)
+    assert pages.count("BTCUSDT") == 2      # more funding than fits on one page
 
 
 # ---------- the demo side ----------

@@ -23,6 +23,7 @@ from .signals import MAJORS, Market
 log = logging.getLogger("report")
 
 PAGE = 1000                 # most rows Binance returns at once
+FUNDING_PAGE = 200          # Binance allows far fewer funding requests with bigger pages
 WEEK_MS = 7 * DAY_MS - 1    # longest period one account request may cover
 MAX_CANDLES = 1500
 PAUSE_S = 0.1               # keeps well under the request limit the bot shares
@@ -173,9 +174,9 @@ def load_market_history(data, symbols, first_day: pd.Timestamp, now_ms: int) -> 
     since = int((first_day - pd.Timedelta(days=FUNDING_DAYS + 9)).timestamp() * 1000)
 
     def daily_funding(symbol):
-        rows = page = data.funding_history(symbol, since)
-        while len(page) == PAGE:
-            page = data.funding_history(symbol, rows[-1]["fundingTime"] + 1)
+        rows = page = data.funding_history(symbol, since, FUNDING_PAGE)
+        while len(page) == FUNDING_PAGE:
+            page = data.funding_history(symbol, rows[-1]["fundingTime"] + 1, FUNDING_PAGE)
             rows = rows + page
         index = pd.to_datetime([r["fundingTime"] for r in rows], unit="ms")
         rates = pd.Series([float(r["fundingRate"]) for r in rows], index, dtype=float)
