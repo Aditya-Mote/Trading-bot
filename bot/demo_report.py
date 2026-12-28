@@ -361,6 +361,11 @@ def make_checks(stops, history, runs, costs, days, replay, bot_runs, halted) -> 
             add("warn", "The bot does not follow the strategy closely", text +
                 " Look at missed days, skipped coins and costs before reading the results.")
 
+    opening = replay.held.iloc[0]
+    if (opening != 0).any():
+        add("warn", "Some fills are missing", "The bot started with an empty account, but the fills "
+            f"found don't add up to its positions in {', '.join(opening.index[opening != 0])}. The "
+            "results of those coins are only roughly right.")
     start_equity = replay.days["start"].iloc[0]
     if abs(replay.mismatch) > 0.001 * start_equity:
         add("warn", "The account history does not add up", f"{replay.mismatch:+,.2f} USDT of the "
@@ -394,10 +399,11 @@ def build_report(trade, data, folder: Path, store: Store, capital: float | None 
     now, start_ms = pd.Timestamp(now_ms, unit="ms"), int(start.timestamp() * 1000)
 
     log.info("Reading the demo account since %s", f"{start:%Y-%m-%d}")
-    update_store(trade, store, start_ms, now_ms)
+    positions = trade.positions()
+    bot_coins = set(State.load(folder / STATE_FILE.name).symbols)
+    update_store(trade, store, bot_coins | set(positions), start_ms, now_ms)
     store.save()
     update_minute_marks(trade, store)
-    positions = trade.positions()
     income = [r for r in store.income.values() if r["asset"] == "USDT"]
     trades = list(store.trades.values())
     symbols = set(positions) | {t["symbol"] for t in trades if t["time"] >= start_ms}
@@ -417,7 +423,7 @@ def build_report(trade, data, folder: Path, store: Store, capital: float | None 
     log.info("Working out what the backtest expected")
     rules, real = parse_rules(trade.exchange_info()), parse_rules(data.exchange_info())
     coins = [s for s in real if s in rules and is_candidate(s)]
-    coins += sorted(set(State.load(folder / STATE_FILE.name).symbols) - set(coins))
+    coins += sorted(bot_coins - set(coins))
     market = load_market_history(data, coins, start, now_ms)
     parts = sleeves(market)
     expected = backtest_days(market, combine(parts)).reindex(full).fillna(0.0)

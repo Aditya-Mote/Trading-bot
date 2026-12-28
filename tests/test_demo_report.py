@@ -215,12 +215,38 @@ def test_long_periods_and_full_pages_are_read_completely(monkeypatch):
 def test_a_second_report_reads_only_what_is_new(folder):
     e = run_sample(folder)
     first = build_report(e, e, folder, Store(folder / "data.json"))
-    calls = []
-    e.user_trades = lambda *a: calls.append(a) or []
+    calls, trade_calls = [], []
+    e.user_trades = lambda *a: trade_calls.append(a) or []
     e.income, income = lambda s, t: calls.append((s, t)) or income(s, t), e.income
     second = build_report(e, e, folder, Store(folder / "data.json"))
     assert len(calls) == 1 and calls[0][1] - calls[0][0] == DAY_MS
+    assert all(end - start == DAY_MS for _, start, end in trade_calls)
     pd.testing.assert_frame_equal(first.days, second.days)
+
+
+def test_fills_without_a_fee_are_found(folder):
+    e = run_sample(folder)
+    normal = build_report(e, e, folder, Store())
+    is_open = [s for s, q in e.held.items() if q]
+    closed = [s for s, q in e.held.items() if not q]
+    assert closed
+    for symbol in (is_open[-1], closed[0]):
+        for b in [b for b in e.bookings if b["symbol"] == symbol]:
+            if b["incomeType"] == "COMMISSION":
+                e.bookings.remove(b)
+                e.wallet -= float(b["income"])
+    r = build_report(e, e, folder, Store())
+    assert r.costs["value"] == normal.costs["value"]
+    assert set(levels(r)) == set(levels(normal))
+
+
+def test_missing_fills_are_reported(folder):
+    e = run_sample(folder)
+    coin = next(s for s, q in e.held.items() if q)
+    e.fills = [t for t in e.fills if t["symbol"] != coin]
+    r = build_report(e, e, folder, Store())
+    assert levels(r)["Some fills are missing"] == "warn"
+    assert coin in next(c.text for c in r.checks if c.title == "Some fills are missing")
 
 
 # ---------- the page ----------

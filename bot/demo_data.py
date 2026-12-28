@@ -67,6 +67,7 @@ class Store:
         self.minute_marks: dict[str, float] = saved.get("minute_marks", {})
         self.stop_checks: dict[str, dict] = saved.get("stop_checks", {})
         self.read_until: int = saved.get("read_until", 0)
+        self.trades_until: dict[str, int] = saved.get("trades_until", {})
 
     def save(self) -> None:
         if not self.path:
@@ -74,7 +75,8 @@ class Store:
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps({
             "income": self.income, "trades": self.trades, "minute_marks": self.minute_marks,
-            "stop_checks": self.stop_checks, "read_until": self.read_until}), encoding="utf-8")
+            "stop_checks": self.stop_checks, "read_until": self.read_until,
+            "trades_until": self.trades_until}), encoding="utf-8")
         os.replace(temporary, self.path)
 
 
@@ -92,7 +94,7 @@ def fetch_period(get, start: int, end: int) -> list[dict]:
     return fetch_period(get, start, middle) + fetch_period(get, middle + 1, end)
 
 
-def update_store(client, store: Store, start_ms: int, now_ms: int) -> None:
+def update_store(client, store: Store, symbols, start_ms: int, now_ms: int) -> None:
     # A day of overlap picks up entries that Binance booked late.
     since = max(start_ms, store.read_until - DAY_MS)
     for row in fetch_period(client.income, since, now_ms):
@@ -100,23 +102,17 @@ def update_store(client, store: Store, start_ms: int, now_ms: int) -> None:
         store.income[key] = row
     store.read_until = now_ms
 
-    # Every fill books a fee, so the fees say which fills are still missing.
-    missing: dict[str, list[int]] = {}
-    for row in store.income.values():
-        if row["incomeType"] == "COMMISSION" and row["time"] >= start_ms:
-            if f"{row['symbol']}|{row['tradeId']}" not in store.trades:
-                missing.setdefault(row["symbol"], []).append(row["time"])
-    for symbol, times in missing.items():
+    # Ask for every coin by name. A tiny fill can be free, and then nothing in the income
+    # history points to it.
+    for symbol in sorted(set(symbols) | {r["symbol"] for r in store.income.values()
+                                         if r["symbol"]}):
         def get(start, end, symbol=symbol):
             return client.user_trades(symbol, start, end)
 
-        times.sort()
-        while times:
-            start = times[0] - 1000
-            end = min(start + WEEK_MS, now_ms)
-            for t in fetch_period(get, start, end):
-                store.trades[f"{symbol}|{t['id']}"] = t
-            times = [t for t in times if t > end]
+        since = max(start_ms, store.trades_until.get(symbol, 0) - DAY_MS)
+        for t in fetch_period(get, since, now_ms):
+            store.trades[f"{symbol}|{t['id']}"] = t
+        store.trades_until[symbol] = now_ms
 
 
 def update_minute_marks(client, store: Store) -> None:
