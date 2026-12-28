@@ -95,12 +95,17 @@ python -m bot.portfolio --resume  # allow trading again after a stop
 - **Daily loss limit:** down 8% since the start of the UTC day (or since the bot first started that day), it closes everything and starts again with the next daily run.
 - **Drop limit:** down 30% from the best balance, it closes everything and stays stopped until `--resume`.
 - **Emergency stop:** run `--close` in any window. A bot running in another window closes and exits too.
-- **Crashes and lost internet:** network errors are retried without ending the bot. After a restart it picks up its positions from
-  Binance and `portfolio_state.json`. It does not start itself after a reboot.
+  If something can't be closed after several tries, it says `NOT everything is closed` and names the coins.
+- **Crashes and lost internet:** network errors are retried without ending the bot, and a daily run that Binance's overload or a lost
+  connection cut short is tried again every 5 minutes. After a restart it picks up its positions from Binance and
+  `portfolio_state.json`. It does not start itself after a reboot.
 - Only one copy can run at a time.
 
 The two loss limits need the bot to be running. Longs have no stop of their own, because stops on longs lost money in the backtest.
 Taking money out of the account looks like a loss to the limits, so run `--resume` after a withdrawal. The limits are in `bot/safety.py`.
+
+`tests/test_rehearsal.py` runs the whole bot against a simulated Binance (`tests/simulated_binance.py`) that follows the rules in
+Binance's documentation. Run it after any change to the bot: `python -m pytest tests/test_rehearsal.py` (about 3 minutes).
 
 The backtest results and their limits are in [research/README.md](research/README.md).
 

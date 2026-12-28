@@ -79,7 +79,7 @@ def long_short(market, score, universe, weekday=REBALANCE_WEEKDAY, share=0.2):
     # A coin with no volatility reading gets no position. Left empty, the fill below
     # would keep its last position from weeks or months ago.
     weights = weights.fillna(0)
-    weekly = pd.Series(weights.index.dayofweek == weekday, weights.index)
+    weekly = pd.Series(weights.index.day_of_week == weekday, weights.index)
     return weights.where(weekly, np.nan).ffill().where(market.close.notna(), 0)
 
 
