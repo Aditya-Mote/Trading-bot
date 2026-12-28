@@ -51,13 +51,13 @@ def verdict(profits: list[float]) -> str:
 def scoreboard(store: Store) -> str:
     ended = store.all("SELECT * FROM trades WHERE profit IS NOT NULL")
     open_count = store.one("SELECT COUNT(*) n FROM trades WHERE profit IS NULL")["n"]
-    pumps = store.one("SELECT COUNT(DISTINCT pump_id) n FROM trades")["n"]
+    pumps = store.one("SELECT COUNT(*) n FROM pumps")["n"]
 
     def profits(rule, keep=lambda t: True):
         return [t["profit"] for t in ended if t["rule"] == rule and keep(t)]
 
     header = f"{'Trades':>6}{'Won':>7}{'Needs':>8}{'Likely range':>13}{'Average':>10}"
-    out = [f"PUMP WATCHER SCOREBOARD   Pumps: {pumps}. Pretend trades ended: "
+    out = [f"PUMP WATCHER SCOREBOARD   Pumps seen: {pumps}. Pretend trades ended: "
            f"{len(ended)}, open: {open_count}", "",
            f"  {'Fixed rules':<27}{header}   2020-24"]
     for rule, name in NAMES.items():

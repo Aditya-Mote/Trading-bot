@@ -211,7 +211,7 @@ def test_a_pump_is_followed_from_start_to_scoreboard(market):
     text = "\n".join(said)
     assert "PUMP #1 PUMPUSDT is up 5" in text and "type  y 1" in text.lower()
     assert "already has your answer" in text and "CALM" not in text
-    assert "Pumps: 1." in scoreboard(watcher.store)
+    assert "Pumps seen: 1." in scoreboard(watcher.store)
 
 
 def test_time_switched_off_gives_the_same_signals_from_history(market, tmp_path):
@@ -235,9 +235,12 @@ def test_time_switched_off_gives_the_same_signals_from_history(market, tmp_path)
 
 def test_signals_from_before_the_first_start_are_not_counted(market):
     market.now_ms = START + 3600 * MINUTE_MS + 6000
-    watcher, _ = make(market)
+    watcher, said = make(market)
     watcher.scan()
     assert len(watcher.store.all("SELECT * FROM pumps")) == 1
+    listed = watcher.watch_list()
+    assert "1h turned red" in listed and "not counted" in listed
+    assert "waiting" not in listed + "".join(said)
     assert not {AT_ONCE, "1h", MAIN} & set(trades(watcher))
 
 

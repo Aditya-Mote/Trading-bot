@@ -200,9 +200,26 @@ class Watcher:
             number = self.store.insert("pumps", symbol=symbol, bar=bar, price=candles.close[i],
                                        day_ago=candles.close[i - rules.DAY])
             rise = candles.close[i] / candles.close[i - rules.DAY] - 1
+            state = self.state(self.store.one("SELECT * FROM pumps WHERE id = ?", number))
             self.say(f"\n{clock(rules.bar_end_ms(bar))}  PUMP #{number} {symbol} is up {rise:.0%} "
-                     f"in 24 hours at {price_text(candles.close[i])}. Waiting for a red candle.\n"
+                     f"in 24 hours at {price_text(candles.close[i])}: {state}.\n"
                      f"  {chart(symbol)}")
+
+    def state(self, pump) -> str:
+        """Where a pump stands, read from its candles rather than from the recorded trades."""
+        candles = self.candles.get(pump["symbol"])
+        if not candles or not candles.close:
+            return "no candles from Binance"
+        signals = rules.find_signals(candles, pump["bar"])
+        red = {r: rules.bar_end_ms(signals[r]) for r in rules.CANDLES if r in signals}
+        if red:
+            early = min(red.values()) < self.store.get("first_start")
+            return (", ".join(f"{r} turned red {clock(ms)}" for r, ms in red.items())
+                    + (" (from before the first start is not counted)" if early else ""))
+        first = max(pump["bar"] - candles.start, 0)
+        if candles.close[-1] < (pump["day_ago"] + max(candles.high[first:])) / 2:
+            return "fell back by half without a clear red candle"
+        return "waiting for a red candle"
 
     def follow_pump(self, pump, books: dict) -> None:
         candles = self.candles[pump["symbol"]]
@@ -383,13 +400,11 @@ class Watcher:
         for p in pumps:
             trades = {t["rule"] for t in
                       self.store.all("SELECT rule FROM trades WHERE pump_id = ?", p["id"])}
-            red = [r for r in rules.CANDLES if r in trades]
-            state = f"{' and '.join(red)} turned red" if red else "waiting for a red candle"
             yours = next((r for r in (YES, NO) if r in trades), "no answer from you yet")
             candles = self.candles.get(p["symbol"])
             now = f", now {price_text(candles.close[-1])}" if candles and candles.close else ""
             out.append(f"  #{p['id']} {p['symbol']}: pumped {clock(rules.bar_end_ms(p['bar']))} "
-                       f"at {price_text(p['price'])}{now}; {state}; {yours}")
+                       f"at {price_text(p['price'])}{now}; {self.state(p)}; {yours}")
         trades = self.store.all("SELECT * FROM trades WHERE profit IS NULL AND rule IN (?, ?, ?, ?)",
                                 *YOURS, rules.MAIN)
         out.append(f"Open pretend trades, yours and the main rule's: {len(trades)}")
