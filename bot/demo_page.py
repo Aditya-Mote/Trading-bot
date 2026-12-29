@@ -69,6 +69,9 @@ def write_page(path: Path, r: Report) -> None:
         _row(["Funding received (+) or paid (\N{MINUS SIGN}), of the account",
               percent(c["funding_demo"]), percent(c["funding_backtest"])]),
     ])
+    if c["odd"]:
+        costs += _row(["Fills over 1% from the mark price, total effect in USDT",
+                       money(sum(c["odd"].values())), "none"])
     daily = "".join(_row([
         f"{d:%d %b %Y}", DAY_NAMES[r.runs[d]], f"{row['balance']:,.2f}", percent(row["demo"]),
         percent(row["backtest"]), percent(row["demo"] - row["backtest"])])

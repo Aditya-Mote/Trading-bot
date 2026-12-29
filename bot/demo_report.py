@@ -42,6 +42,7 @@ COST = FEE + SLIPPAGE
 SURVIVABLE_COST = 0.002      # the blend still made money at this cost per side
 YEARLY_RETURN, SHARPE = 0.16, 1.10
 
+ODD_FILL = 0.01              # a fill this far from the mark price is a demo oddity, not a cost
 ON_TIME_HOURS = 1            # a run later than 01:00 UTC counts as late
 DAY = pd.Timedelta(days=1)
 STRATEGIES = {"carry": "Funding carry", "trend": "Trend on BTC and ETH",
@@ -224,8 +225,13 @@ def classify_days(runs: pd.DataFrame, start: pd.Timestamp, now: pd.Timestamp) ->
 
 def measure_fills(trades: list[dict], minute_marks: dict, replay: Replay,
                   start_ms: int) -> dict:
-    """Traded value, and how much worse than the mark price the fills were."""
+    """Traded value, and how much worse than the mark price the fills were.
+
+    Demo has its own thin order book, so a coin can trade far from the mark price, which
+    follows the real market. One such fill can outweigh all the others. They are kept
+    out of the average and listed with their effect in USDT (above 0 is a gain)."""
     value = measured = slipped = drifted = after_start = 0.0
+    odd: dict[str, float] = {}
     for t in trades:
         if t["time"] < start_ms:
             continue
@@ -235,6 +241,9 @@ def measure_fills(trades: list[dict], minute_marks: dict, replay: Replay,
         mark = minute_marks.get(f"{t['symbol']}|{t['time'] - t['time'] % 60_000}")
         if not mark:
             continue
+        if abs(price / mark - 1) > ODD_FILL:
+            odd[t["symbol"]] = odd.get(t["symbol"], 0.0) - side * (price - mark) * float(t["qty"])
+            continue
         measured += size
         slipped += side * (price / mark - 1) * size
         day = day_of(t["time"])
@@ -243,7 +252,7 @@ def measure_fills(trades: list[dict], minute_marks: dict, replay: Replay,
             after_start += size
             drifted += side * (mark / midnight - 1) * size
     return {"value": value, "slippage": slipped / measured if measured else None,
-            "drift": drifted / after_start if after_start else None}
+            "drift": drifted / after_start if after_start else None, "odd": odd}
 
 
 @dataclass
@@ -309,12 +318,24 @@ def make_checks(stops, history, runs, costs, days, replay, bot_runs, halted) -> 
     elif due:
         add("ok", "No missed days", f"All {plural(due, 'daily run')} happened on time.")
 
-    total = costs["fee_rate"] + (costs["slippage"] or 0) if costs["value"] else None
-    if total is not None:
+    if costs["odd"]:
+        effect = sum(costs["odd"].values())
+        coins = sorted(costs["odd"], key=lambda s: -abs(costs["odd"][s]))
+        named = ", ".join(coins[:5]) + (f" and {len(coins) - 5} more" if len(coins) > 5 else "")
+        add("warn", "Some demo prices were far from the real market",
+            f"Fills in {named} were more than {ODD_FILL:.0%} away from the mark price. Together "
+            f"they {'added' if effect >= 0 else 'cost'} {abs(effect):,.2f} USDT, which a real "
+            "account would probably not see. They are left out of the slippage figure.")
+
+    if costs["slippage"] is not None:
+        total = costs["fee_rate"] + costs["slippage"]
         text = (f"Fees plus slippage come to {total:.3%} of each trade. The backtest assumes "
                 f"{COST:.2%}, and still made money at {SURVIVABLE_COST:.2%}.")
         if total > SURVIVABLE_COST:
             add("bad", "Trading costs far more than assumed", text)
+        elif total <= 0:
+            add("warn", "Trading costs look too low", text + " Trading can't cost less than "
+                "nothing, so the demo's prices are flattering the result.")
         elif total > 1.5 * COST:
             add("warn", "Trading costs more than assumed", text)
         else:
@@ -340,6 +361,11 @@ def make_checks(stops, history, runs, costs, days, replay, bot_runs, halted) -> 
             add("warn", "The bot does not follow the strategy closely", text +
                 " Look at missed days, skipped coins and costs before reading the results.")
 
+    opening = replay.held.iloc[0]
+    if (opening != 0).any():
+        add("warn", "Some fills are missing", "The bot started with an empty account, but the fills "
+            f"found don't add up to its positions in {', '.join(opening.index[opening != 0])}. The "
+            "results of those coins are only roughly right.")
     start_equity = replay.days["start"].iloc[0]
     if abs(replay.mismatch) > 0.001 * start_equity:
         add("warn", "The account history does not add up", f"{replay.mismatch:+,.2f} USDT of the "
@@ -373,10 +399,11 @@ def build_report(trade, data, folder: Path, store: Store, capital: float | None 
     now, start_ms = pd.Timestamp(now_ms, unit="ms"), int(start.timestamp() * 1000)
 
     log.info("Reading the demo account since %s", f"{start:%Y-%m-%d}")
-    update_store(trade, store, start_ms, now_ms)
+    positions = trade.positions()
+    bot_coins = set(State.load(folder / STATE_FILE.name).symbols)
+    update_store(trade, store, bot_coins | set(positions), start_ms, now_ms)
     store.save()
     update_minute_marks(trade, store)
-    positions = trade.positions()
     income = [r for r in store.income.values() if r["asset"] == "USDT"]
     trades = list(store.trades.values())
     symbols = set(positions) | {t["symbol"] for t in trades if t["time"] >= start_ms}
@@ -396,7 +423,7 @@ def build_report(trade, data, folder: Path, store: Store, capital: float | None 
     log.info("Working out what the backtest expected")
     rules, real = parse_rules(trade.exchange_info()), parse_rules(data.exchange_info())
     coins = [s for s in real if s in rules and is_candidate(s)]
-    coins += sorted(set(State.load(folder / STATE_FILE.name).symbols) - set(coins))
+    coins += sorted(bot_coins - set(coins))
     market = load_market_history(data, coins, start, now_ms)
     parts = sleeves(market)
     expected = backtest_days(market, combine(parts)).reindex(full).fillna(0.0)

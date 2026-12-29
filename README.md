@@ -116,7 +116,8 @@ history after three months. What it has read is kept in `demo_report_data.json`.
 - **Checks:** whether every short has its stop, missed or late days, costs, funding, and whether the bot follows the strategy.
 - **Result:** balance, drop from the best balance, and demo against backtest per day. The day the bot started is left out.
 - **By strategy:** an estimate, because the strategies share positions. Each one is credited with the position it asked for.
-- **Slippage:** each fill against the mark price at the start of its minute.
+- **Slippage:** each fill against the mark price at the start of its minute. Fills more than 1% away come from the demo's own thin
+  order book. They are listed separately and left out of the average.
 
 Four to eight weeks can show whether the bot trades as designed. They can't show whether the strategies make money.
 
