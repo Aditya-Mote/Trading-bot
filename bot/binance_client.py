@@ -17,10 +17,25 @@ log = logging.getLogger(__name__)
 
 
 class BinanceError(Exception):
-    def __init__(self, message: str, status: int = 0, retry_after: int = 0):
+    def __init__(self, message: str, status: int = 0, retry_after: int = 0, code: int = 0):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.code = code        # Binance's own error number
+
+
+def is_temporary(error: Exception) -> bool:
+    """Whether trying again later could work: a network problem, a limit or an outage."""
+    if isinstance(error, BinanceError):
+        return error.status in (408, 418, 429) or error.status >= 500
+    return isinstance(error, requests.RequestException)
+
+
+def outcome_unknown(error: Exception) -> bool:
+    """Whether Binance may have carried out the order that got this error."""
+    if isinstance(error, BinanceError):
+        return error.code != THROTTLED and (error.status == 408 or error.status >= 500)
+    return isinstance(error, requests.RequestException)
 
 
 @dataclass(frozen=True)
@@ -30,7 +45,13 @@ class Position:
     mark: float
 
 
-GET_ATTEMPTS = 4
+ATTEMPTS = 4
+MAX_WAIT_S = 60         # give up on a request that would have to wait longer than this
+RECV_WINDOW_MS = 5000   # Binance refuses a request that takes longer than this to arrive
+FUNDING_PAGE = 200      # larger pages have a five times lower request limit
+# Binance error numbers
+THROTTLED = -1008       # overloaded; the order was not carried out
+BAD_TIMESTAMP = -1021
 
 
 class FuturesClient:
@@ -42,31 +63,39 @@ class FuturesClient:
         if api_key:
             self.session.headers["X-MBX-APIKEY"] = api_key
         self.time_offset_ms = 0
+        self.banned_until = 0.0
 
     # ---------- plumbing ----------
     def _request(self, method: str, path: str, params=None, signed=False):
-        """Send a request. Reads are retried after a network problem or rate limit.
+        """Send a request. Reads are retried after a network problem or an outage.
 
-        Orders never are: a lost reply doesn't mean the order was lost."""
-        for attempt in range(1, GET_ATTEMPTS + 1):
-            last = method != "GET" or attempt == GET_ATTEMPTS
+        Orders are only sent again when Binance refused them because of a request limit
+        or a wrong clock. After anything else, such as a lost reply, the order may have
+        been carried out."""
+        for attempt in range(1, ATTEMPTS + 1):
             try:
                 return self._send(method, path, params, signed)
-            except requests.RequestException:
-                if last:
+            except (BinanceError, requests.RequestException) as e:
+                status, code = getattr(e, "status", 0), getattr(e, "code", 0)
+                wait = max(getattr(e, "retry_after", 0), 2 ** attempt)
+                if attempt == ATTEMPTS or status == 418 or wait > MAX_WAIT_S:
                     raise
-                wait = 2 ** attempt
-            except BinanceError as e:
-                if last or not (e.status == 429 or e.status >= 500):
+                if signed and code == BAD_TIMESTAMP:
+                    self.sync_time()    # this computer's clock was changed
+                    continue
+                if status != 429 and not (method == "GET" and is_temporary(e)):
                     raise
-                wait = max(e.retry_after, 2 ** attempt)
             time.sleep(wait)
 
     def _send(self, method: str, path: str, params, signed: bool):
+        # Requests sent during a ban make it longer.
+        ban = self.banned_until - time.monotonic()
+        if ban > 0:
+            raise BinanceError(f"Binance has blocked this address for another {ban:.0f} s", 418)
         params = dict(params or {})
         if signed:
             params["timestamp"] = int(time.time() * 1000) + self.time_offset_ms
-            params["recvWindow"] = 5000
+            params["recvWindow"] = RECV_WINDOW_MS
             query = urlencode(params)
             sig = hmac.new(self.api_secret, query.encode(), hashlib.sha256).hexdigest()
             query += f"&signature={sig}"
@@ -81,8 +110,12 @@ class FuturesClient:
         except ValueError:
             data = resp.text
         if resp.status_code >= 400:
+            retry_after = int(resp.headers.get("Retry-After", 0))
+            if resp.status_code == 418:
+                self.banned_until = time.monotonic() + (retry_after or 120)
+            code = data.get("code", 0) if isinstance(data, dict) else 0
             raise BinanceError(f"{method} {path} -> {resp.status_code}: {data}",
-                               resp.status_code, int(resp.headers.get("Retry-After", 0)))
+                               resp.status_code, retry_after, code)
         return data
 
     def server_time(self) -> int:
@@ -118,7 +151,8 @@ class FuturesClient:
         rows = self._request("GET", "/fapi/v1/premiumIndex")
         return {r["symbol"]: float(r["markPrice"]) for r in rows}
 
-    def funding_history(self, symbol: str, start_ms: int, limit: int = 1000) -> list:
+    def funding_history(self, symbol: str, start_ms: int,
+                        limit: int = FUNDING_PAGE) -> list:
         return self._request("GET", "/fapi/v1/fundingRate",
                              {"symbol": symbol, "startTime": start_ms, "limit": limit})
 
@@ -179,7 +213,8 @@ class FuturesClient:
     def market_order(self, symbol: str, side: str, quantity: float,
                      reduce_only: bool = False):
         params = {"symbol": symbol, "side": side, "type": "MARKET",
-                  "quantity": f"{Decimal(str(quantity)).normalize():f}"}
+                  "quantity": f"{Decimal(str(quantity)).normalize():f}",
+                  "newOrderRespType": "RESULT"}     # reply once it is filled
         if reduce_only:
             params["reduceOnly"] = "true"
         return self._request("POST", "/fapi/v1/order", params, signed=True)
