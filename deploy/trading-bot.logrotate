@@ -1,0 +1,9 @@
+# Rotates bot.log weekly, keeps 8 weeks. Installed by deploy/setup.sh.
+__DIR__/bot.log {
+    weekly
+    rotate 8
+    compress
+    missingok
+    notifempty
+    copytruncate
+}

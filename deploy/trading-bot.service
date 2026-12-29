@@ -1,0 +1,32 @@
+# systemd unit for the trading bot. deploy/setup.sh fills in __USER__ and
+# __DIR__ and installs it as /etc/systemd/system/trading-bot.service.
+[Unit]
+Description=Binance futures band-bounce trading bot
+Wants=network-online.target
+After=network-online.target time-sync.target
+# If the bot fails 5 times in 10 minutes, stop retrying and wait for a human.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+# Keys and settings come from __DIR__/.env (read by bot/config.py).
+ExecStart=__DIR__/.venv/bin/python -m bot.run
+Environment=PYTHONUNBUFFERED=1
+# Restart after a crash or network failure, but not after a clean stop.
+# A restart with a position still open exits at once (the bot refuses to
+# guess its state), so a hard stop can't turn into a trading loop.
+Restart=on-failure
+RestartSec=30
+
+# Hardening: the bot only needs to write bot.log in its own folder.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__DIR__
+
+[Install]
+WantedBy=multi-user.target
