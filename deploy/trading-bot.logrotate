@@ -1,5 +1,5 @@
-# Rotates bot.log weekly, keeps 8 weeks. Installed by deploy/setup.sh.
-__DIR__/bot.log {
+# Rotates the bots' logs weekly, keeps 8 weeks. Installed by deploy/setup.sh.
+__DIR__/bot.log __DIR__/portfolio.log {
     weekly
     rotate 8
     compress
