@@ -134,6 +134,33 @@ schtasks /create /tn "Demo report" /sc daily /st 09:00 /tr "\"%CD%\deploy\daily_
 
 The backtest results and their limits are in [research/README.md](research/README.md).
 
+## Pump watcher (pretend trades only)
+
+Watches every coin on Binance futures for one that is up 50% in a day, then for it to turn, and records pretend 5x shorts with
+a 4% target and an 8% stop. It places no orders and needs no API key, so it can run beside a trading bot.
+
+```bash
+python -m bot.pump_watch --check    # test the connection and stop
+python -m bot.pump_watch            # watch; leave the window open
+python -m bot.pump_watch --score    # the scoreboard
+python -m bot.pump_watch --export   # pump_trades.csv and pump_books.csv for Excel
+```
+
+**The backtest of this setup lost money** (`research/reversal`, PR #13): it needs about 69% wins, got 60 to 69% in 2020-24 and did worse since. A flagged coin is not a tip to trade.
+The watcher is there to collect new evidence, above all on whether your eye picks better than the fixed rule.
+
+- **Setup:** after the pump, a red 1h, 2h or 4h candle that closes below the previous one's low, then the same on a 15-minute candle.
+  Each combination is recorded separately. The main rule, chosen in advance, is the 1h candle and then 15 minutes.
+- **Your eye:** when a coin is flagged, type `y 12` if you would short coin number 12 now, or `n 12` if not. Both start a pretend short at that
+  moment, so the scoreboard can compare the coins you picked with those you turned down. `short PEPE` records a pick of your own.
+- **Order book:** saved for each pumped coin every five minutes, and in full whenever a pretend trade starts.
+- **Prices:** the entry is what the order book would have paid for 500 USDT. Fees, funding and slippage on stops are counted.
+- **Computer off:** up to about four days are filled in from price history when it starts again, without order books. Your picks need it running.
+- **Scoreboard:** shows the win rate beside the rate needed to break even, and the range the true rate probably lies in. Expect months, not
+  days, before that range is narrow enough to decide anything.
+
+Everything is kept in `pump_watch.db`. The rules are in `bot/pump_rules.py` and are fixed, because changing them along the way would spoil the test.
+
 ## Setup
 
 ```bash
