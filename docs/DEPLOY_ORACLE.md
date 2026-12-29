@@ -1,7 +1,8 @@
-# Run the bot on Oracle Cloud (Always Free)
+# Run the bot on a server instead of your laptop
 
-This guide puts the bot on a free Oracle Cloud VM, keeps it running with systemd, and shows how to
-read its logs and update it. It assumes **Binance Demo Trading** keys (`BINANCE_LIVE=false`).
+This guide moves the portfolio bot (`bot.portfolio`) to an always-on Ubuntu server and keeps it running
+with systemd. It uses a free Oracle Cloud VM. Any Ubuntu 24.04 server with 1 GB of memory works the same
+way from step 2 on, for example Amazon Lightsail (1 GB, $7 a month in Dec 2026). It assumes **Binance Demo Trading** keys (`BINANCE_LIVE=false`).
 
 > **Keys.** Never commit `.env` or paste keys into code, issues or chat. This repo leaked live keys
 > before. `.env` is git-ignored, and `setup.sh` sets it to `chmod 600`.
@@ -23,12 +24,13 @@ Things that bite:
 - **Home region only.** Always Free VMs must be in the home region you picked at sign-up, and it can't be changed.
 - **Idle VMs get reclaimed.** On a free account, Oracle may take back a VM whose CPU, network and (on A1) memory
   use all stay under 20% for 7 days. This bot uses almost nothing, so it *will* look idle.
-  The usual fix is to upgrade the account to **Pay As You Go**: Always Free shapes stay free and aren't
-  reclaimed as idle. Set a budget alert at a small amount (Billing → Budgets) so nothing paid sneaks in.
+  Oracle emails first, and a reclaimed VM is stopped, not deleted, so you can start it again in the console.
+  Many users report that upgrading the account to **Pay As You Go** (Always Free shapes stay free) prevents this,
+  but Oracle doesn't confirm it. If you upgrade, set a budget alert at a small amount (Billing → Budgets).
 - **"Out of host capacity"** when creating an A1 VM means your region has no free Arm capacity right now.
   Try another availability domain, try again later, or use an E2.1.Micro VM (1 GB is enough for this bot).
 - **Binance blocks some countries** (the US among them) with HTTP 451 "restricted location". The VM's
-  region counts, not yours. If `--check` in step 4 fails with 451, the region can't be used for Binance.
+  region counts, not yours. The move in step 2 tests this before it changes anything.
 
 ## 1. Create the VM
 
@@ -49,121 +51,67 @@ Things that bite:
 allows SSH (port 22) from anywhere. To tighten it: Networking → Virtual cloud networks → your VCN →
 Security Lists → Default → edit the port 22 rule, set Source CIDR to `<your home IP>/32`.
 
-## 2. Log in
+## 2. Move the bot
 
-```bash
-chmod 600 ~/Downloads/ssh-key-*.key
-ssh -i ~/Downloads/ssh-key-*.key ubuntu@<PUBLIC_IP>
+Do this on the laptop, in the folder of the bot that is trading now, with the latest code. The bot can keep
+running for the first part.
+
+```bat
+cd C:\Users\Admin\Trading-bot
+python -m bot.move_to_server <PUBLIC_IP>
 ```
 
-(On Windows use PowerShell, same command, or PuTTY with the key converted to `.ppk`.)
+It uses the newest `ssh-key-*.key` or `*.pem` in Downloads (or give one with `--key`), and then:
 
-Update the OS once:
+1. checks that the server can reach Binance's demo and market data,
+2. installs the bot on the server,
+3. asks you to press Ctrl+C in the bot's window (**not** `--close`, which sells everything), copies `.env`,
+   the saved state and the history, and runs `--check` on the server, which places no orders,
+4. starts the bot on the server, where it also starts by itself after a reboot.
 
-```bash
-sudo apt-get update && sudo apt-get -y upgrade
-sudo timedatectl set-timezone Asia/Kolkata    # optional: log times in your time zone
-sudo reboot                                    # then ssh in again
-```
+The positions and stops stay at Binance throughout. If something fails before step 4, nothing has moved
+and you can start the bot on the laptop again. If the demo key only allows certain IP addresses, add the
+server's address on Binance first.
 
-## 3. Get the code and install
+**Only one copy may trade the account.** The bot's lock only works within one computer, so the move leaves
+`portfolio_moved.txt` in the laptop's folder. While it is there, `bot.portfolio` refuses to run on the laptop,
+`--close` included, and prints the commands to use instead.
 
-```bash
-git clone https://github.com/Aditya-Mote/Trading-bot.git
-cd Trading-bot
-git checkout rebuild-demo
-bash deploy/setup.sh
-```
+## 3. Look after it
 
-`setup.sh` installs Python and venv, creates `.venv`, installs `requirements.txt`, copies `.env.example`
-to `.env`, and installs the systemd service and a weekly log rotation. It's safe to run again.
-
-## 4. Add demo keys and test
-
-1. Make demo keys: log in at <https://demo.binance.com> → Futures → API Management → Create API.
-   Give the key **Futures** permission only. Under IP access restrictions, add the VM's public IP.
-2. Put them in `.env` on the VM:
-
-   ```bash
-   nano .env        # set BINANCE_API_KEY= and BINANCE_API_SECRET=, keep BINANCE_LIVE=false
-   ```
-
-   Save with Ctrl+O, Enter, Ctrl+X.
-3. Run the check. It places no orders:
-
-   ```bash
-   .venv/bin/python -m bot.run --check
-   .venv/bin/python -m pytest -q
-   ```
-
-   You should see `Mode: DEMO`, a USDT balance, `Max leverage for TRXUSDT`, the bands, and
-   `Check finished. Keys work; no orders placed.`
-
-| Error | Meaning |
-|---|---|
-| `451` / restricted location | Binance blocks this VM's region. See step 0. |
-| `-2015` invalid API key, IP or permissions | Wrong key, key not from demo.binance.com, IP not whitelisted, or Futures not enabled. |
-| `LEVERAGE=29 is above Binance's maximum` | Lower `LEVERAGE` in `.env`. |
-
-## 5. Run it as a service
-
-```bash
-sudo systemctl enable --now trading-bot     # start now and on every boot
-systemctl status trading-bot
-```
-
-The unit is in [`deploy/trading-bot.service`](../deploy/trading-bot.service). How it behaves:
-
-- Starts on boot, once the network is up.
-- If the bot crashes or loses the network at startup, systemd restarts it after 30 s.
-- If it fails 5 times in 10 minutes, systemd gives up and leaves it stopped until you look.
-- When the bot stops itself on purpose (Binance's position differs from what it expected), the restart
-  finds a position open and exits again, so it ends up stopped. It never guesses its way back into a trade.
-  Check the position on Binance, close it by hand, then `sudo systemctl restart trading-bot`.
-- `sudo systemctl stop trading-bot` stops it and it stays stopped. **Stopping does not close an open position.**
-
-## 6. Logs
-
-```bash
-journalctl -u trading-bot -f               # live (Ctrl+C stops watching, not the bot)
-journalctl -u trading-bot --since today
-journalctl -u trading-bot | grep ORDER     # every order placed
-tail -f ~/Trading-bot/bot.log              # same lines, also kept in the repo folder
-```
-
-`bot.log` rotates weekly and keeps 8 weeks (`/etc/logrotate.d/trading-bot`). The bot logs one line per
-minute, so disk use is tiny.
-
-## 7. Update the code
-
-Only update while the bot is flat (the last `pos=` in the log is `FLAT`), because a restart with an
-open position makes the bot refuse to start.
-
-```bash
-cd ~/Trading-bot
-bash deploy/update.sh               # or: bash deploy/update.sh main
-```
-
-`update.sh` asks you to confirm the bot is flat, stops the service, pulls, reinstalls requirements,
-runs the tests and `--check`, then starts the bot again. It stops at the first error and leaves the bot stopped.
-
-To change a setting, edit `.env`, then `sudo systemctl restart trading-bot`.
-
-## 8. Going live later (real money)
-
-Do this only after the demo has run cleanly for a while.
-
-1. Create a **live** key on binance.com with **Futures only, withdrawals off, restricted to the VM's IP**.
-2. In `.env`: put in the live key and secret and set `BINANCE_LIVE=true`. Consider lowering `QUANTITY` and `LEVERAGE` first.
-3. Run `--check`, confirm it says `Mode: LIVE`, then `sudo systemctl restart trading-bot`.
-
-## Quick reference
+Log in with `ssh -i <key file> ubuntu@<PUBLIC_IP>`, then `cd Trading-bot`.
 
 | Task | Command |
 |---|---|
-| Status | `systemctl status trading-bot` |
-| Start / stop / restart | `sudo systemctl start\|stop\|restart trading-bot` |
-| Don't start on boot | `sudo systemctl disable trading-bot` |
-| Live log | `journalctl -u trading-bot -f` |
-| Check keys, no orders | `.venv/bin/python -m bot.run --check` |
-| Update | `bash deploy/update.sh` |
+| Is it running? | `systemctl status portfolio-bot` |
+| Live log | `journalctl -u portfolio-bot -f` (Ctrl+C stops watching, not the bot) |
+| Today's plan, no orders | `.venv/bin/python -m bot.portfolio --check` |
+| Stop, positions stay open | `sudo systemctl stop portfolio-bot` |
+| Start | `sudo systemctl start portfolio-bot` |
+| **Emergency stop, closes everything** | `.venv/bin/python -m bot.portfolio --close` |
+| Trade again after that | `.venv/bin/python -m bot.portfolio --resume`, then start |
+| Update the code | `bash deploy/update.sh` |
+| Results report | `.venv/bin/python -m bot.demo_report --no-open`, then copy `demo_report.html` |
+
+- After a crash, systemd restarts the bot in 30 seconds. After 5 failures in 10 minutes it stays stopped until
+  you look. Nothing messages you when that happens, so check now and then.
+- While the bot is stopped, the shorts keep their stops at Binance, but the loss limits don't work.
+- `portfolio.log` rotates weekly and keeps 8 weeks.
+- The unit is [`deploy/portfolio-bot.service`](../deploy/portfolio-bot.service).
+
+| Error | Meaning |
+|---|---|
+| `451` / restricted location | Binance blocks the server's country. Use another region. |
+| `-2015` invalid API key, IP or permissions | Wrong key, or the key doesn't allow the server's IP address. |
+| `The account has positions this bot did not open` | `portfolio_state.json` is missing or old. Don't delete anything; copy the right one over. |
+
+## 4. Move back to the laptop
+
+1. On the server: `sudo systemctl disable --now portfolio-bot`.
+2. Copy `portfolio_state.json` and `portfolio_history.csv` from the server into the laptop's folder.
+3. Delete `portfolio_moved.txt` there and run `python -m bot.portfolio`.
+
+## The old single-coin bot
+
+`setup.sh` also installs `trading-bot.service` for `bot.run`, switched off. It can't share an account with the
+portfolio bot, and starting one stops the other. Its strategy lost money in every backtest.
