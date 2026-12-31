@@ -1,0 +1,33 @@
+# systemd unit for the portfolio bot. deploy/setup.sh fills in __USER__ and
+# __DIR__ and installs it as /etc/systemd/system/portfolio-bot.service.
+[Unit]
+Description=Binance demo portfolio bot (three strategies)
+Wants=network-online.target
+After=network-online.target time-sync.target
+# The two bots can't share an account.
+Conflicts=trading-bot.service
+# If the bot fails 5 times in 10 minutes, stop retrying and wait for a human.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+# Keys and settings come from __DIR__/.env (read by bot/config.py).
+ExecStart=__DIR__/.venv/bin/python -m bot.portfolio
+Environment=PYTHONUNBUFFERED=1
+# Same as Ctrl+C: the bot exits cleanly and its positions stay open.
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=30
+
+# Hardening: the bot only needs to write to its own folder.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__DIR__
+
+[Install]
+WantedBy=multi-user.target

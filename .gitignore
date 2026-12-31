@@ -9,6 +9,7 @@ portfolio_state.json
 portfolio_history.csv
 portfolio_halt.txt
 portfolio.lock
+portfolio_moved.txt
 pump_watch.db*
 pump_watch.lock
 pump_trades.csv

@@ -41,6 +41,7 @@ STATE_FILE = ROOT / "portfolio_state.json"
 HISTORY_FILE = ROOT / "portfolio_history.csv"
 HALT_FILE = ROOT / "portfolio_halt.txt"   # while this exists the bot won't trade
 LOCK_FILE = ROOT / "portfolio.lock"
+MOVED_FILE = ROOT / "portfolio_moved.txt"  # left behind by bot.move_to_server
 
 DAY_MS = 86_400_000
 HISTORY_DAYS = 200         # enough for monthly coin selection plus every lookback
@@ -624,6 +625,9 @@ def main():
                       help="close every position and stay stopped until --resume")
     mode.add_argument("--resume", action="store_true", help="allow trading again after a stop")
     args = p.parse_args()
+    if MOVED_FILE.is_file():
+        # Even --close must not run here: this copy no longer knows what is open.
+        raise SystemExit(MOVED_FILE.read_text(encoding="utf-8").strip())
 
     # Some coin names use Chinese characters, which a Windows console may not print.
     sys.stderr.reconfigure(errors="backslashreplace")

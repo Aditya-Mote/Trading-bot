@@ -98,7 +98,7 @@ python -m bot.portfolio --resume  # allow trading again after a stop
   If something can't be closed after several tries, it says `NOT everything is closed` and names the coins.
 - **Crashes and lost internet:** network errors are retried without ending the bot, and a daily run that Binance's overload or a lost
   connection cut short is tried again every 5 minutes. After a restart it picks up its positions from Binance and
-  `portfolio_state.json`. It does not start itself after a reboot.
+  `portfolio_state.json`. On a PC it does not start itself after a reboot; on a server it does.
 - Only one copy can run at a time.
 
 The two loss limits need the bot to be running. Longs have no stop of their own, because stops on longs lost money in the backtest.
@@ -174,7 +174,8 @@ Never commit keys. `.env` is git-ignored.
 
 ## Run on a server
 
-To run it 24/7 on a free Oracle Cloud VM with systemd, see [docs/DEPLOY_ORACLE.md](docs/DEPLOY_ORACLE.md).
+To run the portfolio bot 24/7 without your laptop, `python -m bot.move_to_server <server IP>` moves it to an Ubuntu server
+with its open positions. For the whole process, with a free Oracle Cloud VM, see [docs/DEPLOY_ORACLE.md](docs/DEPLOY_ORACLE.md).
 
 ## Run
 
